@@ -2,10 +2,9 @@
 # Usage: ./factory.sh setup | run TICKET | approve TICKET --by NAME | ship TICKET | watch | status
 set -euo pipefail
 cd "$(dirname "$0")"
+command -v uv >/dev/null || { echo "uv is needed: https://docs.astral.sh/uv/getting-started/installation/"; exit 1; }
 if [ "${1:-}" = "setup" ]; then
-    python3 -c 'import sys; sys.exit(sys.version_info[:2] < (3, 13))' || { echo "Python 3.13 or newer is needed."; exit 1; }
-    [ -d .venv ] || python3 -m venv .venv
-    .venv/bin/pip install -q -r requirements.txt
+    uv sync --locked
     # The factory merges into the repository it lives in, so it gets its own.
     if [ ! -e .git ]; then
         git init -q -b main
@@ -15,5 +14,5 @@ if [ "${1:-}" = "setup" ]; then
     echo "Ready. Try: ./factory.sh run DATA-101 --agent replay"
     exit
 fi
-[ -x .venv/bin/python ] || { echo "Run ./factory.sh setup first."; exit 1; }
-exec .venv/bin/python -m factory "$@"
+[ -d .venv ] || { echo "Run ./factory.sh setup first."; exit 1; }
+exec uv run --no-sync python -m factory "$@"
