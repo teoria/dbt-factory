@@ -1,15 +1,19 @@
 [project]
 name = "dbt-factory"
-version = "0.1.0"
-description = "A small ASDLC factory for dbt and data tasks"
-requires-python = ">=3.13"
+version = "0.2.0"
+description = "Turn data tickets into checked dbt changes with AI agents"
+readme = "README.md"
+requires-python = ">=3.11"
 dependencies = [
-    "dbt-core==1.12.8",
-    "dbt-duckdb==1.12.0",
-    "duckdb==2.0.1",
-    "sqlfluff==4.6.1",
-    "pyyaml==6.0.5",
+    "dbt-core>=1.10",
+    "dbt-duckdb>=1.10",
+    "duckdb>=1.4",
+    "sqlfluff>=4.0",
+    "pyyaml>=6.0",
 ]
+
+[project.scripts]
+factory = "dbt_factory.__main__:main"
 
 [dependency-groups]
 dev = [
@@ -17,13 +21,6 @@ dev = [
     "pytest-xdist==3.8.0",
 ]
 
-[project.scripts]
-factory = "factory.__main__:main"
-
 [build-system]
 requires = ["uv_build>=0.11,<0.12"]
 build-backend = "uv_build"
-
-[tool.uv.build-backend]
-module-name = "factory"
-module-root = ""

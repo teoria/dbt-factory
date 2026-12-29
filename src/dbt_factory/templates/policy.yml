@@ -1,13 +1,19 @@
 # The rules people set. The agents cannot edit this file: the scope check rejects it.
+# Paths are relative to the dbt project.
 max_rounds: 3
 session_budget_usd: 1.50      # spending cap for each plan, build or test session
 
-allowed_paths:
-  - dbt_project/models/**/*.sql
-  - dbt_project/models/**/*.yml
-  - dbt_project/tests/**/*.sql
+raw_data: raw_data            # folder of CSV files, loaded as raw.<file name>
 
-# Rejected before any agent-written SQL runs. DuckDB is also locked down, see factory/util.py.
+allowed_paths:
+  - models/**/*.sql
+  - models/**/*.yml
+  - tests/**/*.sql
+
+# New or changed models here need a description, unique and not_null tests, and a unit test.
+tested_folders: [models/marts/]
+
+# Rejected before any agent-written SQL runs. DuckDB also runs without access to files or the network.
 forbidden_anywhere:
   - '\b(env_var|run_query|load_result|sql_header|set_sql_header|builtins|modules)\b'
   - '\b(pre|post)[-_]hook\b'

@@ -2,7 +2,7 @@
 
 You are working on one ticket for a dbt project (DuckDB).
 
-- Edit only `.sql` and `.yml` files under `dbt_project/models/` and `.sql` files under `dbt_project/tests/`.
+- Edit only `.sql` and `.yml` files under `models/` and `.sql` files under `tests/`.
 - You cannot run commands. The factory runs dbt after you finish and sends you any failures.
 - Staging models rename and cast. Business logic belongs in `models/marts/`.
 - Each mart has its own YAML file next to it, named after the model. Tickets then rarely touch the same file.

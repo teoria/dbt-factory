@@ -1,0 +1,14 @@
+# Copy this file, name it after the ticket, and fill it in. Then: uv run factory run TICKET
+id: EXAMPLE-1
+title: What should change, in one line
+type: feature                 # feature, bug or incident
+status: draft                 # change to ready when a person has finished the ticket
+problem: >
+  What is wrong or missing, and for whom. Say what must be true afterwards, not how to build it.
+may_change: []                # existing models whose data may change
+# Each check is DuckDB SQL that returns the rows that are WRONG. No rows means it passes.
+# Raw tables are raw.<file name>. A mart called fct_orders is main_marts.fct_orders.
+done_when:
+  - text: Every order has an amount
+    sql: |
+      select order_id from main_marts.fct_orders where amount is null

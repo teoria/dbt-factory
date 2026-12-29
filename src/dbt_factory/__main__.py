@@ -17,7 +17,7 @@ def main():
             c.add_argument("ticket", metavar="TICKET", help="for example DATA-101")
         return c
 
-    command("demo", "replay the three example tickets, for free", ticket=False)
+    command("init", "add the factory's files to this dbt project", ticket=False)
     c = command("run", "work on a ticket with Claude")
     c.add_argument("--agent", choices=["claude", "replay"], default="claude")
     c.add_argument("--record", action="store_true", help="save the sessions so they can be replayed")
@@ -29,15 +29,14 @@ def main():
     c.add_argument("--by", required=True, metavar="NAME", help="who approves")
     command("ship", "ship a change that is ready")
     c = command("watch", "test new raw data and open draft tickets for failures", ticket=False)
-    c.add_argument("--raw", default="raw_data", metavar="FOLDER", help="for example raw_data_incident")
+    c.add_argument("--raw", metavar="FOLDER", help="a folder of CSV files, if not the one in policy.yml")
     command("status", "list every run", ticket=False)
 
     o = p.parse_args()
     try:
         match o.cmd:
-            case "demo":
-                for ticket in ("DATA-101", "DATA-102", "DATA-103"):
-                    pipeline.run(ticket, "replay")
+            case "init":
+                pipeline.init()
             case "run":
                 pipeline.run(o.ticket, o.agent, o.record, not o.no_ship)
             case "replay":
