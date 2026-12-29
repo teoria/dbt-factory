@@ -7,17 +7,18 @@ A small, working ASDLC factory for data work. A ticket goes in. Agents plan, bui
 You need [uv](https://docs.astral.sh/uv/) and git. uv installs Python 3.13 if you don't have it, and the exact package versions in `uv.lock`.
 
 ```bash
-make setup
-make demo
-make review T=DATA-102
-make approve T=DATA-102 BY=YOUR_NAME
-make watch RAW=raw_data_incident
-make status
+uv run factory demo
+uv run factory review DATA-102
+uv run factory approve DATA-102 --by YOUR_NAME
+uv run factory watch --raw raw_data_incident
+uv run factory status
 ```
 
-`make` alone lists every command. Each one calls `./factory.sh`, which has a few more options, such as `run DATA-101 --no-ship`.
+The first command also installs everything. If you downloaded a zip instead of cloning, run `./factory.sh setup` once before it, because the factory needs its own git repository.
 
-`make demo` and `make replay T=DATA-101` re-apply recorded Claude sessions. They are free and work offline after setup, and the checks still run for real. `make run T=DATA-101` uses Claude Code live, which must be installed and signed in. The recorded runs cost $0.43, $0.30 and $0.04.
+`uv run factory demo` and `uv run factory replay DATA-101` re-apply recorded Claude sessions. They are free, and the checks still run for real. `uv run factory run DATA-101` uses Claude Code live, which must be installed and signed in. The recorded runs cost $0.43, $0.30 and $0.04.
+
+`uv run factory --help` lists every command. The same ones exist as `make` targets, such as `make approve T=DATA-102 BY=YOUR_NAME`. Run `make` to list them.
 
 | Ticket | What it asks for | What happens |
 |---|---|---|
@@ -59,7 +60,7 @@ Each run leaves a one-page summary for the reviewer in `.factory/runs/TICKET/rev
 | `dbt_project/` | The sample project |
 | `pyproject.toml` | Python dependencies. Change them with `uv add` and `uv remove`, then commit `uv.lock` too |
 
-Run the tests with `make test`. Most of them play a careless or hostile agent and check that it gets stopped.
+Run the tests with `uv run pytest -n 4 tests` or `make test`. Most of them play a careless or hostile agent and check that it gets stopped.
 
 ## Before you use it on real data
 
@@ -67,4 +68,4 @@ Run the tests with `make test`. Most of them play a careless or hostile agent an
 - **Approval.** `--by` is just a name typed on the command line. Use pull request reviews for real approvals.
 - **Comparison.** Whole tables are compared in memory. On large tables, compare in the warehouse by key.
 - **Personal data.** The check looks for telling column names and email-like values. It will miss a renamed phone or name column.
-- **Merging.** Low-risk changes merge without a person. Use `./factory.sh run TICKET --no-ship` to stop that.
+- **Merging.** Low-risk changes merge without a person. Use `uv run factory run TICKET --no-ship` to stop that.
