@@ -3,7 +3,7 @@
   "goal": "Give marketing a way to email every customer for the spring campaign. The ticket asks for a campaign_audience mart with customer_id, first_name, email and region.",
   "changes": [],
   "assumptions": [
-    "first_name and email count as personal data: the rules name them, and dbt_project/models/staging/_staging.yml says stg_customers contains personal data and stays in staging.",
+    "first_name and email count as personal data: the rules name them, and models/staging/_staging.yml says stg_customers contains personal data and stays in staging.",
     "campaign_audience would be a mart outside staging, so the rule applies to it even if it is only used for an export.",
     "Hashing or masking the email would not meet the ticket, because the email tool needs real addresses."
   ],

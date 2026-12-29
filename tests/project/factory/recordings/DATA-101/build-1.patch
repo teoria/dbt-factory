@@ -1,8 +1,8 @@
-diff --git a/dbt_project/models/marts/fct_customer_orders.sql b/dbt_project/models/marts/fct_customer_orders.sql
+diff --git a/models/marts/fct_customer_orders.sql b/models/marts/fct_customer_orders.sql
 new file mode 100644
 index 0000000..050f448
 --- /dev/null
-+++ b/dbt_project/models/marts/fct_customer_orders.sql
++++ b/models/marts/fct_customer_orders.sql
 @@ -0,0 +1,17 @@
 +with orders as (
 +    select
@@ -21,11 +21,11 @@ index 0000000..050f448
 +    orders.last_order_date
 +from {{ ref('dim_customers') }} as customers
 +left join orders on customers.customer_id = orders.customer_id
-diff --git a/dbt_project/models/marts/fct_customer_orders.yml b/dbt_project/models/marts/fct_customer_orders.yml
+diff --git a/models/marts/fct_customer_orders.yml b/models/marts/fct_customer_orders.yml
 new file mode 100644
 index 0000000..b0bfd1f
 --- /dev/null
-+++ b/dbt_project/models/marts/fct_customer_orders.yml
++++ b/models/marts/fct_customer_orders.yml
 @@ -0,0 +1,43 @@
 +version: 2
 +
@@ -70,11 +70,11 @@ index 0000000..b0bfd1f
 +        - {customer_id: 1, order_count: 4, first_order_date: "2024-01-05", last_order_date: "2024-03-20"}
 +        - {customer_id: 2, order_count: 1, first_order_date: "2024-02-10", last_order_date: "2024-02-10"}
 +        - {customer_id: 3, order_count: 0, first_order_date: null, last_order_date: null}
-diff --git a/dbt_project/tests/assert_fct_customer_orders_matches_staging.sql b/dbt_project/tests/assert_fct_customer_orders_matches_staging.sql
+diff --git a/tests/assert_fct_customer_orders_matches_staging.sql b/tests/assert_fct_customer_orders_matches_staging.sql
 new file mode 100644
 index 0000000..e6676a7
 --- /dev/null
-+++ b/dbt_project/tests/assert_fct_customer_orders_matches_staging.sql
++++ b/tests/assert_fct_customer_orders_matches_staging.sql
 @@ -0,0 +1,29 @@
 +-- Returns customers that are missing from or extra in fct_customer_orders,
 +-- or whose count or dates differ from the orders in staging.

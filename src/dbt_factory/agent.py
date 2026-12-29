@@ -3,7 +3,7 @@ import json
 import os
 import subprocess
 
-from .util import ROOT, Stop, git
+from .util import Stop, git, project, settings
 
 TEXT, LIST = {"type": "string"}, {"type": "array", "items": {"type": "string"}}
 READ, EDIT = "Read,Glob,Grep", "Read,Glob,Grep,Edit,Write"
@@ -31,7 +31,7 @@ def ticket_text(ticket):
 
 
 def plan_prompt(ticket):
-    return ((ROOT / "AGENT_RULES.md").read_text() + ticket_text(ticket) + """
+    return (settings("agent_rules.md") + ticket_text(ticket) + """
 # Your step: plan
 
 Read the dbt project and plan this ticket for another engineer. Do not write the code.
@@ -42,7 +42,7 @@ Return needs_human if the ticket breaks a rule or if a wrong guess would be expe
 
 
 def build_prompt(ticket, plan, feedback):
-    text = (ROOT / "AGENT_RULES.md").read_text() + ticket_text(ticket) + f"""
+    text = settings("agent_rules.md") + ticket_text(ticket) + f"""
 # Your step: build
 
 Carry out this plan. If it is wrong, return needs_human and show why.
@@ -110,7 +110,7 @@ class Team:
     """Runs the sessions, or replays recorded ones so the example works offline and costs nothing."""
 
     def __init__(self, ticket_id, work, mode, record, budget):
-        self.dir = ROOT / "recordings" / ticket_id
+        self.dir = project().root / "factory/recordings" / ticket_id
         self.work, self.mode, self.record, self.budget = work, mode, record, budget
         self.cost, self.count = 0.0, {}
 
@@ -121,7 +121,7 @@ class Team:
             if not answer.exists():
                 raise Stop(f"No recording of {step} {n} for this ticket. Use --agent claude.")
             if patch.exists():
-                git("apply", "--whitespace=nowarn", cwd=self.work, stdin=patch.read_text())
+                git("apply", "--whitespace=nowarn", f"--directory={project().prefix}", cwd=self.work, stdin=patch.read_text())
             return json.loads(answer.read_text())
         before = snapshot(self.work)
         result, cost = claude(step, prompt, self.work, self.budget)
@@ -129,7 +129,7 @@ class Team:
         if self.record:
             self.dir.mkdir(parents=True, exist_ok=True)
             answer.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
-            if diff := git("diff", "--binary", before, snapshot(self.work)):
+            if diff := git("diff", "--binary", "--relative", before, snapshot(self.work), cwd=self.work):
                 patch.write_text(diff + "\n")
         return result
 

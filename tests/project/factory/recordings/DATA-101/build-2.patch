@@ -1,7 +1,7 @@
-diff --git a/dbt_project/models/marts/fct_customer_orders.sql b/dbt_project/models/marts/fct_customer_orders.sql
+diff --git a/models/marts/fct_customer_orders.sql b/models/marts/fct_customer_orders.sql
 index 050f448..e2218f7 100644
---- a/dbt_project/models/marts/fct_customer_orders.sql
-+++ b/dbt_project/models/marts/fct_customer_orders.sql
+--- a/models/marts/fct_customer_orders.sql
++++ b/models/marts/fct_customer_orders.sql
 @@ -1,17 +1,8 @@
 -with orders as (
 -    select

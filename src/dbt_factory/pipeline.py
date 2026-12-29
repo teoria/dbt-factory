@@ -2,13 +2,14 @@
 import json
 import re
 import shutil
+from pathlib import Path
 from types import SimpleNamespace
 
 import yaml
 
 from . import agent, gates
 from .agent import snapshot
-from .util import BOT, ROOT, STATE, Stop, dbt, git, load_raw, manifest, policy
+from .util import BOT, Stop, dbt, git, load_raw, manifest, policy, project, state_dir
 
 
 def say(text):
@@ -18,7 +19,7 @@ def say(text):
 def load_ticket(ticket_id):
     if not re.fullmatch(r"[A-Z]+-[A-Z0-9-]+", ticket_id):
         raise Stop("Ticket ids look like DATA-101.")
-    path = ROOT / "tickets" / f"{ticket_id}.yml"
+    path = project().root / "factory/tickets" / f"{ticket_id}.yml"
     if not path.exists():
         raise Stop(f"No such ticket: {path}")
     t = yaml.safe_load(path.read_text())
@@ -31,7 +32,7 @@ def load_ticket(ticket_id):
 
 
 def run_dir(ticket_id):
-    return STATE / "runs" / ticket_id
+    return state_dir() / "runs" / ticket_id
 
 
 def load_run(ticket_id):
@@ -46,24 +47,35 @@ def save_run(run):
     (run_dir(run["id"]) / "run.json").write_text(json.dumps(run, indent=2))
 
 
+def check_committed():
+    if dirty := git("status", "--porcelain", "--", *project().sources):
+        raise Stop(f"The dbt project has uncommitted changes. Commit them first.\n{dirty}")
+
+
 def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
     ticket, rules, out = load_ticket(ticket_id), policy(), run_dir(ticket_id)
-    if git("status", "--porcelain", "--", "dbt_project"):
-        raise Stop("dbt_project has uncommitted changes. Commit them first.")
-    work, branch = STATE / "work" / ticket_id, f"factory/{ticket_id}"
-    git("worktree", "remove", "--force", str(work), check=False)
+    check_committed()
+    tree, branch = state_dir() / "work" / ticket_id, f"factory/{ticket_id}"
+    git("worktree", "remove", "--force", str(tree), check=False)
     git("worktree", "prune")
-    shutil.rmtree(work, ignore_errors=True)
+    shutil.rmtree(tree, ignore_errors=True)
     shutil.rmtree(out, ignore_errors=True)
     state = {"id": ticket_id, "title": ticket["title"], "target": git("branch", "--show-current"),
              "base": git("rev-parse", "HEAD"), "branch": branch, "status": "running", "rounds": [], "cost_usd": 0}
     say(f"\n{ticket_id}: {ticket['title']}")
-    git("worktree", "add", "-B", branch, str(work), "HEAD")
+    git("worktree", "add", "-B", branch, str(tree), "HEAD")
+    work = tree / project().prefix
+    if project().has_packages:
+        installed = project().root / project().packages
+        if not installed.exists():
+            raise Stop("The project's dbt packages are not installed. Run `uv run dbt deps` first.")
+        # A copy, so an agent can never reach the installed ones.
+        shutil.copytree(installed, work / project().packages, dirs_exist_ok=True)
     save_run(state)
 
     base = out / "base"
-    load_raw(base / "warehouse.duckdb", ROOT / "raw_data")
-    ok, log = dbt("build", work / "dbt_project", base)
+    load_raw(base / "warehouse.duckdb", project().root / rules["raw_data"])
+    ok, log = dbt("build", work, base)
     if not ok:
         raise Stop(f"The project does not build before any change, so nothing can be compared.\n{log[-1500:]}")
     if not gates.failed_checks(ticket, base / "warehouse.duckdb"):
@@ -88,14 +100,14 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
         if result["status"] == "needs_human":
             return finish(state, "needs_human", result["summary"])
 
-        stat = git("diff", "--numstat", "--no-renames", base_tree, after).splitlines()
+        stat = git("diff", "--numstat", "--no-renames", "--no-relative", base_tree, after).splitlines()
         ctx = SimpleNamespace(
             ticket=ticket, policy=rules, work=work, base=base, new=out / f"round-{n}", diff=[], plan=plan,
             team=team, probes=probes, patch=git("diff", base_tree, after),
-            changed=[line.split("\t")[2] for line in stat],
+            changed=[inside(line.split("\t")[2]) for line in stat],
             lines=sum(int(x) for line in stat for x in line.split("\t")[:2] if x.isdigit()))
         ctx.new_db = ctx.new / "warehouse.duckdb"
-        load_raw(ctx.new_db, ROOT / "raw_data")
+        load_raw(ctx.new_db, project().root / rules["raw_data"])
         feedback = None
         for name, gate in gates.GATES:
             try:
@@ -115,6 +127,8 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
     else:
         return finish(state, "blocked", f"Still failing after {n} rounds. Last failure: {feedback}")
 
+    if project().has_packages:
+        git("rm", "-rq", "--cached", "--ignore-unmatch", project().packages, cwd=work)
     git(*BOT, "commit", "--no-verify", "-m", f"{ticket_id}: {ticket['title']}", cwd=work)
     state.update(commit=git("rev-parse", "HEAD", cwd=work), diff=ctx.diff, reasons=gates.approval_reasons(ctx))
     if state["reasons"]:
@@ -123,11 +137,15 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
     return ship(ticket_id) if auto_ship else state
 
 
+def inside(path):
+    """A path in the repository as seen from the dbt project. Anything outside it matches no allowed path."""
+    prefix = project().prefix
+    if not prefix:
+        return path
+    return path.removeprefix(prefix + "/") if path.startswith(prefix + "/") else f"../{path}"
+
+
 def run(ticket_id, *args, **kwargs):
-    # The factory commits and merges, so never let git fall through to a repository further up.
-    top = git("rev-parse", "--show-toplevel", check=False)
-    if not top or not ROOT.samefile(top):
-        raise Stop("This folder is not its own git repository yet. Run ./factory.sh setup first.")
     try:
         return _run(ticket_id, *args, **kwargs)
     except Stop as e:
@@ -207,31 +225,27 @@ def ship(ticket_id):
         raise Stop("The branch moved after the checks ran. Run the ticket again.")
     if git("branch", "--show-current") != s["target"] or git("rev-parse", "HEAD") != s["base"]:
         raise Stop(f"{s['target']} moved after the checks ran. Run the ticket again.")
-    if git("status", "--porcelain", "--", "dbt_project"):
-        raise Stop("dbt_project has uncommitted changes. Commit them first.")
+    check_committed()
     message = f"Ship {ticket_id}: {s['title']}" + (f"\n\nApproved-by: {s['approved_by']}" if s.get("approved_by") else "")
     git(*BOT, "merge", "--no-ff", "-m", message, s["commit"])
-    git("worktree", "remove", "--force", str(STATE / "work" / ticket_id), check=False)
+    git("worktree", "remove", "--force", str(state_dir() / "work" / ticket_id), check=False)
     s["status"] = "shipped"
     save_run(s)
-    prod = STATE / "prod"
-    load_raw(prod / "warehouse.duckdb", ROOT / "raw_data")
-    ok, log = dbt("build", ROOT / "dbt_project", prod)
+    prod = state_dir() / "prod"
+    load_raw(prod / "warehouse.duckdb", project().root / policy()["raw_data"])
+    ok, log = dbt("build", project().root, prod)
     say(f"  -> shipped to {s['target']}; production build {'passed' if ok else 'FAILED'}")
     if not ok:
         raise Stop(log[-2000:])
     return s
 
 
-def watch(raw):
+def watch(raw=None):
     """Run today's data through the shipped models. Each failing test becomes a draft ticket."""
-    raw_dir = ROOT / raw
-    if not list(raw_dir.glob("*.csv")):
-        raise Stop(f"No CSV files in {raw_dir}")
-    out = STATE / "watch"
-    load_raw(out / "warehouse.duckdb", raw_dir)
+    out = state_dir() / "watch"
+    load_raw(out / "warehouse.duckdb", project().root / (raw or policy()["raw_data"]))
     (out / "target/run_results.json").unlink(missing_ok=True)
-    ok, log = dbt("build", ROOT / "dbt_project", out)
+    ok, log = dbt("build", project().root, out)
     if ok:
         say("All tests pass on the new data.")
         return []
@@ -249,22 +263,38 @@ def watch(raw):
         else:
             name = r["unique_id"].split(".")[2]
         ticket_id = "INC-" + re.sub(r"[^A-Z0-9]+", "-", name.upper()).strip("-")
-        path = ROOT / "tickets" / f"{ticket_id}.yml"
+        path = project().root / "factory/tickets" / f"{ticket_id}.yml"
         if path.exists():
-            say(f"Already open: {path.relative_to(ROOT)}")
+            say(f"Already open: {path.relative_to(project().root)}")
             continue
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(yaml.safe_dump({
             "id": ticket_id, "title": f"{name} fails on new data", "type": "incident", "status": "draft",
             "problem": f"dbt reported: {r['message']}\nDecide whether the data or the model is wrong.",
             "may_change": [], "done_when": []}, sort_keys=False, allow_unicode=True))
         created.append(ticket_id)
-        say(f"New draft ticket: {path.relative_to(ROOT)}")
+        say(f"New draft ticket: {path.relative_to(project().root)}")
     return created
 
 
 def status():
-    rows = [json.loads(f.read_text()) for f in sorted((STATE / "runs").glob("*/run.json"))]
+    rows = [json.loads(f.read_text()) for f in sorted((state_dir() / "runs").glob("*/run.json"))]
     for s in rows:
         say(f"{s['id']:<10} {s['status']:<18} rounds {len(s['rounds'])}  cost ${s['cost_usd']:.2f}  {s['title']}")
     if not rows:
         say("Nothing has run yet.")
+
+
+def init():
+    """Add the factory's files to this dbt project. Files that exist are left alone."""
+    root, templates = project().root, Path(__file__).parent / "templates"
+    for name, target in {"policy.yml": "factory/policy.yml", "agent_rules.md": "factory/agent_rules.md",
+                         "EXAMPLE-1.yml": "factory/tickets/EXAMPLE-1.yml", "sqlfluff": ".sqlfluff"}.items():
+        f = root / target
+        if f.exists():
+            say(f"  kept     {target}")
+            continue
+        f.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(templates / name, f)
+        say(f"  created  {target}")
+    say("Read factory/policy.yml and factory/agent_rules.md, make them yours, and commit them.")
