@@ -1,0 +1,4 @@
+{
+  "status": "done",
+  "summary": "Fixed the ST06 lint failure in fct_customer_orders.sql. The model now left joins dim_customers to fct_orders and aggregates directly, instead of using a CTE plus coalesce. This puts the plain column before the calculations and keeps the ticket's column order (customer_id, order_count, first_order_date, last_order_date). Results should be the same: count(orders.order_id) gives 0 and the dates are null for customers with no orders. The YAML (descriptions, key tests, unit test) and the singular test against staging from the previous attempt are unchanged. No existing models were touched. I could not run lint or dbt here, so this fix is not yet verified."
+}

@@ -1,0 +1,25 @@
+{
+  "status": "ready",
+  "goal": "Add a mart, fct_customer_orders, with exactly one row per customer showing how many orders they placed and the dates of their first and last order, including customers who never ordered.",
+  "changes": [
+    "Add the model dbt_project/models/marts/fct_customer_orders.sql with exactly these columns: customer_id, order_count, first_order_date, last_order_date. The customer list comes from dim_customers and the orders from fct_orders, both existing marts. Customers with no orders are kept, with order_count 0 and null dates.",
+    "Add dbt_project/models/marts/fct_customer_orders.yml with a model description that states the grain and that all order statuses count, a description for each column, unique and not_null tests on customer_id, and a not_null test on order_count.",
+    "In the same YAML file, add at least one dbt unit test covering: a customer with several orders on different dates and with different statuses, including returned; a customer with exactly one order (first and last dates equal); and a customer with no orders (count 0, null dates).",
+    "Add a singular test under dbt_project/tests/ that compares the mart with the orders in staging (stg_orders) and customers in stg_customers. It returns rows when a customer is missing or extra, or when a count or date differs. This checks both 'Done when' points against real data.",
+    "Do not change any existing model, YAML file or test."
+  ],
+  "assumptions": [
+    "Orders of every status count (placed, shipped, completed, returned), because the ticket says counts must match the raw orders and names no exclusions. The description should say so.",
+    "An order counts whether or not it was paid. Payments play no part in this mart.",
+    "'Every customer' means every row in stg_customers, which dim_customers passes through unfiltered with a tested unique, not-null customer_id.",
+    "fct_orders has one row per order in stg_orders: it applies no filter and joins payments already grouped by order_id. Its order_id is tested unique and not null.",
+    "'Empty dates' means null, not a placeholder date.",
+    "first_order_date and last_order_date are dates, not timestamps, using the existing order_date cast from ordered_at with no time zone conversion.",
+    "Orders with a null customer_id belong to no customer and are left out. The existing relationships test ignores nulls, so such rows would not be flagged today. Orders pointing to an unknown customer already fail that test.",
+    "An order with a null order_date, if any exists, still counts but does not affect the first or last date. A customer whose orders all lack dates would have a positive count and null dates.",
+    "Raw data was not inspected, as this step can only read project files.",
+    "Only customer_id identifies the customer in the mart; no names, emails or other personal data are included.",
+    "Outside this ticket: fct_orders sums all payment attempts, including failed ones, although its amount is described as the total paid. This does not affect the new mart and should not be fixed here, but may deserve its own ticket."
+  ],
+  "reason": ""
+}

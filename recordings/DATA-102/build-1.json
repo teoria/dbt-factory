@@ -1,0 +1,4 @@
+{
+  "status": "done",
+  "summary": "fct_orders.amount now sums only payments with status 'success'. Failed attempts no longer inflate it, and every order keeps its row, with 0 when nothing was paid.\n\n- models/marts/fct_orders.sql: added `where status = 'success'` to the payments CTE. The left join and coalesce are unchanged.\n- models/marts/fct_orders.yml: updated the model and amount descriptions and kept all existing tests. Added one unit test covering a failed attempt then a successful retry, several successful payments, only failed payments, and no payments.\n\nI have not run dbt, so the model and the new unit test are untested.\n\nFor finance: successful gift card payments still count towards the amount, so totals may differ from bank receipts alone."
+}

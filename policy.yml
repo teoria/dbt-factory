@@ -1,0 +1,31 @@
+# The rules people set. The agents cannot edit this file: the scope check rejects it.
+max_rounds: 3
+session_budget_usd: 1.50      # spending cap for each plan, build or test session
+
+allowed_paths:
+  - dbt_project/models/**/*.sql
+  - dbt_project/models/**/*.yml
+  - dbt_project/tests/**/*.sql
+
+# Rejected before any agent-written SQL runs. DuckDB is also locked down, see factory/util.py.
+forbidden_anywhere:
+  - '\b(env_var|run_query|load_result|sql_header|set_sql_header|builtins|modules)\b'
+  - '\b(pre|post)[-_]hook\b'
+  - '\bcall\s+statement\b|\badapter\s*\.|\bcontext\s*[\[.]'
+forbidden_sql:
+  - '\b(attach|copy|install|load|pragma|drop|delete|truncate|insert|update|grant)\b'
+  - '\bread_(csv|parquet|json|text|blob)\w*'
+
+# Personal data may live in staging and nowhere else.
+personal_data:
+  allowed_schema: main_staging
+  allowed_folder: models/staging/
+  column_names: '(e_?mail|phone|first_?name|last_?name|full_?name|address|birth|cpf|ssn)'
+  value_pattern: '[^@\s]+@[^@\s]+\.[a-z]{2,}'
+
+# Any one of these sends the change to a person. Otherwise it ships by itself.
+approval_needed_when:
+  existing_data_changes: true
+  column_or_model_removed: true
+  existing_test_removed_or_changed: true
+  changed_lines_over: 150
