@@ -1,0 +1,22 @@
+{
+  "status": "ready",
+  "goal": "Make fct_orders.amount equal the sum of an order's successful payments, and 0 when nothing was successfully paid. Today the mart sums every payment attempt, so an order with a failed attempt followed by a successful retry shows double (e.g. orders 5 and 10), and an order with only a failed attempt shows an amount never received (orders 20 and 38).",
+  "changes": [
+    "models/marts/fct_orders.sql: count only payments with status 'success' in the order amount. Keep one row for every order, including orders with only failed payments or no payments, which must show 0. Columns, grain and all other values stay the same.",
+    "models/marts/fct_orders.yml: update the model and amount descriptions to say that only successful payments count, failed attempts are excluded, and orders with nothing paid show 0. Keep all existing tests.",
+    "models/marts/fct_orders.yml: add at least one dbt unit test for the amount logic. Cover: a failed attempt then a successful retry (counted once), several successful payments (summed), only failed payments (0), and no payments at all (0).",
+    "No staging changes: stg_payments already exposes status and must keep one row per payment attempt, including failed ones. dim_customers is not affected."
+  ],
+  "assumptions": [
+    "Only payment status 'success' counts as paid. The accepted_values test on stg_payments allows only 'success' and 'failed', and the ticket's acceptance query uses 'success'.",
+    "A null or unexpected payment status is not counted as paid.",
+    "All payment methods count when successful, including gift_card. The acceptance query does not filter by method, although gift card payments may not appear as bank receipts, so fct_orders may still differ from a bank-only total.",
+    "Several successful payments on one order are legitimate and are summed, not deduplicated. The raw_data payments file has no order with more than one successful payment.",
+    "Returned orders keep their paid amount. The data has no refund records and the ticket does not ask for refunds to be netted off.",
+    "Order status does not affect the amount: a placed order with no successful payment stays in the mart with 0.",
+    "amount stays in currency units as decimal, converted from cents in stg_payments. That conversion is correct and needs no change.",
+    "fct_orders is a table that is fully rebuilt on each run, so past orders are corrected by the next run without a backfill.",
+    "The data findings come from reading the CSV files in raw_data; no queries or dbt commands were run."
+  ],
+  "reason": ""
+}

@@ -1,0 +1,11 @@
+{
+  "status": "needs_human",
+  "goal": "Give marketing a way to email every customer for the spring campaign. The ticket asks for a campaign_audience mart with customer_id, first_name, email and region.",
+  "changes": [],
+  "assumptions": [
+    "first_name and email count as personal data: the rules name them, and dbt_project/models/staging/_staging.yml says stg_customers contains personal data and stays in staging.",
+    "campaign_audience would be a mart outside staging, so the rule applies to it even if it is only used for an export.",
+    "Hashing or masking the email would not meet the ticket, because the email tool needs real addresses."
+  ],
+  "reason": "The ticket conflicts with the rule that personal data (names, emails, phones, addresses) must never leave staging. The requested mart would expose first_name and email for every customer, and its done-when condition requires the email, so no compliant version can satisfy it. The existing dim_customers mart is documented as having no personal data and stg_customers as staying in staging. \n\nSomeone with authority over personal data needs to choose: (1) keep the rule and have the email tool's list come from an approved, access-controlled route outside the marts; (2) have the mart carry only customer_id and region, with emails matched by customer_id in an approved system, which means changing the ticket's done-when; or (3) approve a documented exception to the rule, including who can access the mart. \n\nAlso confirm whether \"every customer\" is right: a search of the project's models for email and personal-data terms showed no consent or unsubscribe field, so the list could include people who have not agreed to marketing email or have opted out. No files were changed."
+}

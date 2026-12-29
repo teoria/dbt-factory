@@ -1,0 +1,11 @@
+version: 2
+
+models:
+  - name: fct_orders
+    description: One row per order, with the amount paid.
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+      - name: amount
+        description: Total paid for the order.
+        data_tests: [not_null]

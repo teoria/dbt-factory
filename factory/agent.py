@@ -1,0 +1,139 @@
+"""The three workers: plan, build, test. Each is a fresh session that sees only what is passed to it."""
+import json
+import os
+import subprocess
+
+from .util import ROOT, Stop, git
+
+TEXT, LIST = {"type": "string"}, {"type": "array", "items": {"type": "string"}}
+READ, EDIT = "Read,Glob,Grep", "Read,Glob,Grep,Edit,Write"
+
+
+def schema(**props):
+    return {"type": "object", "properties": props, "required": list(props)}
+
+
+STEPS = {
+    "plan": (READ, schema(status={"enum": ["ready", "needs_human"]}, goal=TEXT, changes=LIST, assumptions=LIST,
+                          reason={"type": "string", "description": "Why a person is needed, or empty"})),
+    "build": (EDIT, schema(status={"enum": ["done", "needs_human"]},
+                           summary={"type": "string", "description": "What you changed, or why you stopped"})),
+    "test": (READ, schema(probes={"type": "array", "minItems": 1, "maxItems": 6, "items": schema(
+        claim={"type": "string", "description": "What must be true"},
+        sql={"type": "string", "description": "DuckDB query returning the rows that break the claim"})})),
+}
+
+
+def ticket_text(ticket):
+    return (f"\n# Ticket {ticket['id']}: {ticket['title']}\n\n{ticket['problem']}\n\nDone when:\n"
+            + "".join(f"- {c['text']}\n" for c in ticket["done_when"])
+            + f"\nExisting models whose data may change: {', '.join(ticket['may_change']) or 'none'}\n")
+
+
+def plan_prompt(ticket):
+    return ((ROOT / "AGENT_RULES.md").read_text() + ticket_text(ticket) + """
+# Your step: plan
+
+Read the dbt project and plan this ticket for another engineer. Do not write the code.
+Say what changes and in which models, and leave the how open. List everything you took for granted
+under assumptions, such as which statuses count or how nulls behave.
+Return needs_human if the ticket breaks a rule or if a wrong guess would be expensive.
+""")
+
+
+def build_prompt(ticket, plan, feedback):
+    text = (ROOT / "AGENT_RULES.md").read_text() + ticket_text(ticket) + f"""
+# Your step: build
+
+Carry out this plan. If it is wrong, return needs_human and show why.
+
+Goal: {plan['goal']}
+Changes:
+{bullets(plan['changes'])}
+Assumed:
+{bullets(plan['assumptions'])}
+"""
+    if feedback:
+        text += f"\n# Your last attempt failed\n\nYour edits are still in place. Fix them.\n\n{feedback}\n"
+    return text
+
+
+def test_prompt(ticket, plan, diff, tables, errors):
+    # The builder's own explanation is left out on purpose, so it cannot talk the tester round.
+    text = ticket_text(ticket) + f"""
+# Your step: test
+
+Someone else made the change below. Try to break it. You cannot run anything: write DuckDB queries, and the
+factory runs them on the built warehouse. Each query must return the rows that are WRONG, and no rows if the
+claim holds. Compare with the raw.* tables rather than trusting the models. Test what the ticket asks for and
+the edge cases it implies, not your own preferences. Everything the plan assumed is a claim to check, not a fact.
+
+Assumed by the plan:
+{bullets(plan['assumptions'])}
+
+Tables and columns:
+{tables}
+
+```diff
+{diff}
+```
+"""
+    if errors:
+        text += f"\nYour last queries did not run. Fix them and return the full set again:\n{errors}\n"
+    return text
+
+
+def bullets(items):
+    return "\n".join(f"- {i}" for i in items) or "- nothing"
+
+
+def claude(step, prompt, work, budget):
+    """Claude Code, headless: file tools only, confined to the worktree, no shell, no MCP servers."""
+    tools, shape = STEPS[step]
+    cmd = ["claude", "-p", "--restricted", "--strict-mcp-config", "--no-session-persistence",
+           "--tools", tools, "--permission-mode", "acceptEdits" if "Edit" in tools else "dontAsk",
+           "--max-budget-usd", str(budget), "--output-format", "json", "--json-schema", json.dumps(shape)]
+    if os.environ.get("FACTORY_MODEL"):
+        cmd += ["--model", os.environ["FACTORY_MODEL"]]
+    try:
+        p = subprocess.run(cmd, cwd=work, input=prompt, capture_output=True, text=True, timeout=1200)
+    except FileNotFoundError:
+        raise Stop("Claude Code is not installed. Install it, or use --agent replay.")
+    try:
+        out = json.loads(p.stdout)
+        return out["structured_output"], round(out.get("total_cost_usd", 0), 4)
+    except (json.JSONDecodeError, KeyError, TypeError):
+        raise Stop(f"The {step} session did not finish: {(p.stdout or p.stderr)[-600:]}")
+
+
+class Team:
+    """Runs the sessions, or replays recorded ones so the example works offline and costs nothing."""
+
+    def __init__(self, ticket_id, work, mode, record, budget):
+        self.dir = ROOT / "recordings" / ticket_id
+        self.work, self.mode, self.record, self.budget = work, mode, record, budget
+        self.cost, self.count = 0.0, {}
+
+    def ask(self, step, prompt):
+        n = self.count[step] = self.count.get(step, 0) + 1
+        answer, patch = self.dir / f"{step}-{n}.json", self.dir / f"{step}-{n}.patch"
+        if self.mode == "replay":
+            if not answer.exists():
+                raise Stop(f"No recording of {step} {n} for this ticket. Use --agent claude.")
+            if patch.exists():
+                git("apply", "--whitespace=nowarn", cwd=self.work, stdin=patch.read_text())
+            return json.loads(answer.read_text())
+        before = snapshot(self.work)
+        result, cost = claude(step, prompt, self.work, self.budget)
+        self.cost += cost
+        if self.record:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            answer.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
+            if diff := git("diff", "--binary", before, snapshot(self.work)):
+                patch.write_text(diff + "\n")
+        return result
+
+
+def snapshot(work):
+    git("add", "-A", "-f", cwd=work)
+    return git("write-tree", cwd=work)

@@ -1,0 +1,28 @@
+{
+  "probes": [
+    {
+      "claim": "Each order amount equals the sum of its successful raw payments, to the cent, and is 0 (not null) when nothing was paid",
+      "sql": "with paid as (select order_id, sum(amount_cents) as cents from raw.payments where status = 'success' group by order_id) select o.id as order_id, f.amount, coalesce(p.cents, 0) as expected_cents from raw.orders o left join paid p on p.order_id = o.id left join main_marts.fct_orders f on f.order_id = o.id where f.amount is null or cast(f.amount * 100 as decimal(38,2)) is distinct from cast(coalesce(p.cents, 0) as decimal(38,2))"
+    },
+    {
+      "claim": "fct_orders has exactly one row for every raw order: none dropped (including orders with no successful payment), duplicated or invented",
+      "sql": "with r as (select id as order_id, count(*) as n from raw.orders group by id), f as (select order_id, count(*) as n from main_marts.fct_orders group by order_id) select coalesce(r.order_id, f.order_id) as order_id, r.n as raw_rows, f.n as fct_rows from r full outer join f on r.order_id = f.order_id where r.n is distinct from 1 or f.n is distinct from 1"
+    },
+    {
+      "claim": "Total revenue in fct_orders equals the total of all successful raw payments, so no successful payment is lost or counted twice",
+      "sql": "select f.total_cents, p.total_cents as expected_cents from (select coalesce(sum(amount), 0) * 100 as total_cents from main_marts.fct_orders) f cross join (select coalesce(sum(amount_cents), 0) as total_cents from raw.payments where status = 'success') p where f.total_cents <> p.total_cents"
+    },
+    {
+      "claim": "Raw payment status is only ever exactly 'success' or 'failed', so the filter does not miss a null, differently cased, padded or unexpected status",
+      "sql": "select id, order_id, status, amount_cents from raw.payments where status is null or status not in ('success', 'failed')"
+    },
+    {
+      "claim": "No order has more than one successful payment in the raw data, as the plan states, so summing does not hide a double charge",
+      "sql": "select order_id, count(*) as successful_payments, sum(amount_cents) as total_cents from raw.payments where status = 'success' group by order_id having count(*) > 1"
+    },
+    {
+      "claim": "The customer, date and status of each order are unchanged from the raw orders",
+      "sql": "select o.id as order_id, o.customer_id, f.customer_id as fct_customer_id, o.ordered_at, f.order_date, o.status, f.status as fct_status from raw.orders o join main_marts.fct_orders f on f.order_id = o.id where f.customer_id is distinct from o.customer_id or f.order_date is distinct from cast(o.ordered_at as date) or f.status is distinct from o.status"
+    }
+  ]
+}

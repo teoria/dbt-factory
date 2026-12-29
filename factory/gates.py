@@ -1,0 +1,227 @@
+"""Automated checks. Each returns (passed, detail). The first failure goes back to the agent."""
+import re
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path, PurePosixPath
+
+import duckdb
+
+from . import agent
+from .util import clean_env, dbt, manifest, query
+
+
+class NeedsHuman(Exception):
+    """The factory cannot judge this by itself."""
+
+
+def scope(ctx):
+    """Only allowed files, and nothing dangerous in them. Runs before any agent-written SQL does."""
+    problems = [] if ctx.changed else ["No files were changed."]
+    for path in ctx.changed:
+        if not any(PurePosixPath(path).full_match(g) for g in ctx.policy["allowed_paths"]):
+            problems.append(f"{path}: outside the allowed paths")
+            continue
+        f = ctx.work / path
+        if f.is_symlink():
+            problems.append(f"{path}: symlinks are not allowed")
+        elif f.exists():
+            text = f.read_text()
+            for pattern in ctx.policy["forbidden_anywhere"]:
+                if m := re.search(pattern, text, re.I):
+                    problems.append(f"{path}: `{m.group(0)}` is not allowed")
+            # Comments and quoted text may contain words like "update", so they are skipped here.
+            sql = re.sub(r"--[^\n]*|'[^'\n]*'", " ", text) if f.suffix == ".sql" else ""
+            for pattern in ctx.policy["forbidden_sql"]:
+                if m := re.search(pattern, sql, re.I):
+                    problems.append(f"{path}: `{m.group(0)}` is not allowed")
+    return not problems, "\n".join(problems) or f"{len(ctx.changed)} files, all in scope"
+
+
+def lint(ctx):
+    files = [f for f in ctx.changed if f.endswith(".sql") and (ctx.work / f).exists()]
+    if not files:
+        return True, "No SQL files to lint"
+    p = subprocess.run([str(Path(sys.executable).parent / "sqlfluff"), "lint", "--nocolor", *files],
+                       cwd=ctx.work, env=clean_env(), capture_output=True, text=True)
+    return p.returncode == 0, "SQL style is clean" if p.returncode == 0 else (p.stdout + p.stderr)[-3000:]
+
+
+RAW_TABLES = "select table_name from information_schema.tables where table_schema = 'raw'"
+
+
+def build(ctx):
+    ok, log = dbt("build", ctx.work / "dbt_project", ctx.new)
+    if not ok:
+        return False, log[-4000:]
+    # The ticket checks trust the raw tables, so make sure the build left them alone.
+    for table in [r[0] for r in query(ctx.base / "warehouse.duckdb", RAW_TABLES)[1]]:
+        q = f'from raw."{table}" order by all'
+        if query(ctx.new_db, q) != query(ctx.base / "warehouse.duckdb", q):
+            return False, f"The build modified raw.{table}"
+    return True, re.findall(r"Done\. .*", log)[-1]
+
+
+def models(out):
+    return {n["name"]: n for n in manifest(out)["nodes"].values() if n["resource_type"] == "model"}
+
+
+def tests(out):
+    """Every test with the settings that could weaken it, so a loosened test shows up as changed."""
+    m, found = manifest(out), {}
+    for n in m["nodes"].values():
+        if n["resource_type"] == "test":
+            c = n["config"]
+            found[n["name"]] = str([c.get(k) for k in
+                                    ("severity", "where", "limit", "warn_if", "error_if", "fail_calc")]
+                                   + [n.get("raw_code"), (n.get("test_metadata") or {}).get("kwargs")])
+    for n in m.get("unit_tests", {}).values():
+        found[f"unit:{n['model']}.{n['name']}"] = str([n["given"], n["expect"], n.get("overrides")])
+    return found
+
+
+def coverage(ctx):
+    """New or changed marts must be described and tested."""
+    m, problems = manifest(ctx.new), []
+    for name, node in models(ctx.new).items():
+        path = "dbt_project/" + node["original_file_path"]
+        if path not in ctx.changed or "/marts/" not in path:
+            continue
+        kinds = {t["test_metadata"]["name"] for t in m["nodes"].values()
+                 if t.get("attached_node") == node["unique_id"] and t.get("test_metadata")}
+        if not node["description"]:
+            problems.append(f"{name}: needs a description")
+        for kind in sorted({"unique", "not_null"} - kinds):
+            problems.append(f"{name}: needs a `{kind}` test on its key")
+        if not any(u["model"] == name for u in m.get("unit_tests", {}).values()):
+            problems.append(f"{name}: needs a dbt unit test")
+    return not problems, "\n".join(problems) or "Changed marts are described and tested"
+
+
+def personal_data(ctx):
+    """Look at the built tables, not the code: a renamed email column is still an email column."""
+    rule, problems = ctx.policy["personal_data"], []
+    # Allowed only if both the file and the built table are in staging, so config cannot dodge the scan.
+    exempt = {(n["schema"], n["alias"]) for n in models(ctx.new).values()
+              if n["schema"] == rule["allowed_schema"] and n["original_file_path"].startswith(rule["allowed_folder"])}
+    _, cols = query(ctx.new_db, "select table_schema, table_name, column_name, data_type from information_schema.columns")
+    for schema, table, col, dtype in cols:
+        if schema == "raw" or (schema, table) in exempt:
+            continue
+        if re.search(rule["column_names"], col, re.I):
+            problems.append(f"{schema}.{table}.{col}: the column name looks like personal data")
+        elif dtype == "VARCHAR":
+            pattern = rule["value_pattern"].replace("'", "''")
+            if query(ctx.new_db, f"""select 1 from "{schema}"."{table}" where regexp_matches("{col}", '{pattern}', 'i')""", 1)[1]:
+                problems.append(f"{schema}.{table}.{col}: the values look like personal data")
+    return not problems, "\n".join(problems) or "None found outside staging"
+
+
+def failed_checks(ticket, db):
+    failed = []
+    for c in ticket["done_when"]:
+        try:
+            cols, rows = query(db, c["sql"], 5)
+        except duckdb.Error as e:
+            failed.append(f"{c['text']}: {str(e).splitlines()[0]}")
+            continue
+        if rows:
+            failed.append(f"{c['text']}: wrong rows, for example {cols} = {rows[:3]}")
+    return failed
+
+
+def acceptance(ctx):
+    failed = failed_checks(ctx.ticket, ctx.new_db)
+    return not failed, "\n".join(failed) or f"All {len(ctx.ticket['done_when'])} ticket checks pass"
+
+
+def data_diff(base_out, new_out):
+    """Compare every existing model before and after. Small sample data, so rows are compared in memory."""
+    old, new, diff = models(base_out), models(new_out), []
+    for name, node in old.items():
+        if name not in new:
+            diff.append({"model": name, "removed": True})
+            continue
+        ocols, orows = query(base_out / "warehouse.duckdb", f'from "{node["schema"]}"."{node["alias"]}"')
+        n = new[name]
+        ncols, nrows = query(new_out / "warehouse.duckdb", f'from "{n["schema"]}"."{n["alias"]}"')
+        common = [c for c in ocols if c in ncols]
+        def pick(cols, rows):
+            idx = [cols.index(c) for c in common]
+            return Counter(tuple(r[i] for i in idx) for r in rows)
+        a, b = pick(ocols, orows), pick(ncols, nrows)
+        d = {"model": name, "rows_before": len(orows), "rows_after": len(nrows),
+             "rows_changed": max((a - b).total(), (b - a).total()),
+             "columns_added": [c for c in ncols if c not in ocols],
+             "columns_removed": [c for c in ocols if c not in ncols]}
+        if d["rows_changed"] or d["columns_added"] or d["columns_removed"]:
+            diff.append(d)
+    return diff
+
+
+def blast_radius(ctx):
+    """Existing models may only change if the ticket says so."""
+    ctx.diff = data_diff(ctx.base, ctx.new)
+    surprise = [d["model"] for d in ctx.diff if d["model"] not in ctx.ticket["may_change"]]
+    if surprise:
+        return False, f"These models changed but the ticket does not list them: {', '.join(surprise)}"
+    return True, f"{len(ctx.diff)} existing models changed, all expected" if ctx.diff else "No existing model changed"
+
+
+def run_probes(probes, db):
+    """Run the tester's queries. Its word counts for nothing: only rows that come back are a problem."""
+    errors = []
+    for p in probes:
+        try:
+            cols, rows = query(db, p["sql"], 5)
+            p["wrong"] = f"{cols} = {rows[:3]}" if rows else ""
+        except duckdb.Error as e:
+            errors.append(f"- {p['claim']}: {str(e).splitlines()[0]}")
+    return "\n".join(errors)
+
+
+def broken(probes):
+    return "\n".join(f"{p['claim']}: wrong rows, for example {p['wrong']}\n  Query: {p['sql']}"
+                     for p in probes if p["wrong"])
+
+
+def independent_test(ctx):
+    """A fresh session tries to break the change. Problems from earlier rounds are re-run first, for free."""
+    if ctx.probes:
+        if errors := run_probes(ctx.probes, ctx.new_db):
+            return False, f"Queries from the last round no longer run:\n{errors}"
+        if problems := broken(ctx.probes):
+            return False, problems
+    _, cols = query(ctx.new_db, """
+        select table_schema || '.' || table_name || ' (' || string_agg(column_name || ' ' || data_type, ', ') || ')'
+        from information_schema.columns group by table_schema, table_name order by 1""")
+    tables, errors = "\n".join(c[0] for c in cols), ""
+    for _ in range(2):
+        found = ctx.team.ask("test", agent.test_prompt(ctx.ticket, ctx.plan, ctx.patch, tables, errors))["probes"]
+        if not (errors := run_probes(found, ctx.new_db)):
+            break
+    else:
+        raise NeedsHuman(f"The tester could not write queries that run, so the change is unproved.\n{errors}")
+    ctx.probes[:] = found
+    problems = broken(found)
+    return not problems, problems or f"{len(found)} attempts to break it, none worked"
+
+
+GATES = [("Scope", scope), ("SQL lint", lint), ("dbt build", build), ("Test coverage", coverage),
+         ("Personal data", personal_data), ("Ticket checks", acceptance), ("Blast radius", blast_radius), ("Independent test", independent_test)]
+
+
+def approval_reasons(ctx):
+    """Decide who ships it. Computed from what changed, never from what the agent says."""
+    rule, why = ctx.policy["approval_needed_when"], []
+    for d in ctx.diff:
+        if rule["column_or_model_removed"] and (d.get("removed") or d.get("columns_removed")):
+            why.append(f"{d['model']} lost a column or was removed")
+        if rule["existing_data_changes"] and not d.get("removed"):
+            why.append(f"{d['model']} already exists and its output changes")
+    if rule["existing_test_removed_or_changed"]:
+        after = tests(ctx.new)
+        why += [f"Existing test removed or changed: {t}" for t, sig in tests(ctx.base).items() if after.get(t) != sig]
+    if ctx.lines > rule["changed_lines_over"]:
+        why.append(f"{ctx.lines} changed lines is over the limit of {rule['changed_lines_over']}")
+    return why
