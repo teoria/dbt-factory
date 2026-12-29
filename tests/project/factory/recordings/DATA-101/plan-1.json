@@ -2,10 +2,10 @@
   "status": "ready",
   "goal": "Add a mart, fct_customer_orders, with exactly one row per customer showing how many orders they placed and the dates of their first and last order, including customers who never ordered.",
   "changes": [
-    "Add the model dbt_project/models/marts/fct_customer_orders.sql with exactly these columns: customer_id, order_count, first_order_date, last_order_date. The customer list comes from dim_customers and the orders from fct_orders, both existing marts. Customers with no orders are kept, with order_count 0 and null dates.",
-    "Add dbt_project/models/marts/fct_customer_orders.yml with a model description that states the grain and that all order statuses count, a description for each column, unique and not_null tests on customer_id, and a not_null test on order_count.",
+    "Add the model models/marts/fct_customer_orders.sql with exactly these columns: customer_id, order_count, first_order_date, last_order_date. The customer list comes from dim_customers and the orders from fct_orders, both existing marts. Customers with no orders are kept, with order_count 0 and null dates.",
+    "Add models/marts/fct_customer_orders.yml with a model description that states the grain and that all order statuses count, a description for each column, unique and not_null tests on customer_id, and a not_null test on order_count.",
     "In the same YAML file, add at least one dbt unit test covering: a customer with several orders on different dates and with different statuses, including returned; a customer with exactly one order (first and last dates equal); and a customer with no orders (count 0, null dates).",
-    "Add a singular test under dbt_project/tests/ that compares the mart with the orders in staging (stg_orders) and customers in stg_customers. It returns rows when a customer is missing or extra, or when a count or date differs. This checks both 'Done when' points against real data.",
+    "Add a singular test under tests/ that compares the mart with the orders in staging (stg_orders) and customers in stg_customers. It returns rows when a customer is missing or extra, or when a count or date differs. This checks both 'Done when' points against real data.",
     "Do not change any existing model, YAML file or test."
   ],
   "assumptions": [

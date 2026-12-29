@@ -3,23 +3,29 @@ import re
 import subprocess
 import sys
 from collections import Counter
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 import duckdb
 
 from . import agent
-from .util import clean_env, dbt, manifest, query
+from .util import clean_env, dbt, manifest, project, query
 
 
 class NeedsHuman(Exception):
     """The factory cannot judge this by itself."""
 
 
+def matches(path, pattern):
+    """`*` stays within a folder and `**/` spans any number of them."""
+    parts = re.split(r"(\*\*/|\*)", pattern)
+    return re.fullmatch("".join({"**/": "(?:.+/)?", "*": "[^/]*"}.get(p, re.escape(p)) for p in parts), path)
+
+
 def scope(ctx):
     """Only allowed files, and nothing dangerous in them. Runs before any agent-written SQL does."""
     problems = [] if ctx.changed else ["No files were changed."]
     for path in ctx.changed:
-        if not any(PurePosixPath(path).full_match(g) for g in ctx.policy["allowed_paths"]):
+        if not any(matches(path, g) for g in ctx.policy["allowed_paths"]):
             problems.append(f"{path}: outside the allowed paths")
             continue
         f = ctx.work / path
@@ -51,7 +57,7 @@ RAW_TABLES = "select table_name from information_schema.tables where table_schem
 
 
 def build(ctx):
-    ok, log = dbt("build", ctx.work / "dbt_project", ctx.new)
+    ok, log = dbt("build", ctx.work, ctx.new)
     if not ok:
         return False, log[-4000:]
     # The ticket checks trust the raw tables, so make sure the build left them alone.
@@ -63,7 +69,8 @@ def build(ctx):
 
 
 def models(out):
-    return {n["name"]: n for n in manifest(out)["nodes"].values() if n["resource_type"] == "model"}
+    return {n["name"]: n for n in manifest(out)["nodes"].values()
+            if n["resource_type"] == "model" and n["package_name"] == project().name}
 
 
 def tests(out):
@@ -81,11 +88,11 @@ def tests(out):
 
 
 def coverage(ctx):
-    """New or changed marts must be described and tested."""
+    """New or changed models in the tested folders must be described and tested."""
     m, problems = manifest(ctx.new), []
     for name, node in models(ctx.new).items():
-        path = "dbt_project/" + node["original_file_path"]
-        if path not in ctx.changed or "/marts/" not in path:
+        path = node["original_file_path"]
+        if path not in ctx.changed or not path.startswith(tuple(ctx.policy["tested_folders"])):
             continue
         kinds = {t["test_metadata"]["name"] for t in m["nodes"].values()
                  if t.get("attached_node") == node["unique_id"] and t.get("test_metadata")}
@@ -95,7 +102,7 @@ def coverage(ctx):
             problems.append(f"{name}: needs a `{kind}` test on its key")
         if not any(u["model"] == name for u in m.get("unit_tests", {}).values()):
             problems.append(f"{name}: needs a dbt unit test")
-    return not problems, "\n".join(problems) or "Changed marts are described and tested"
+    return not problems, "\n".join(problems) or "Changed models are described and tested"
 
 
 def personal_data(ctx):

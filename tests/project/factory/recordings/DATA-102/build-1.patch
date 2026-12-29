@@ -1,7 +1,7 @@
-diff --git a/dbt_project/models/marts/fct_orders.sql b/dbt_project/models/marts/fct_orders.sql
+diff --git a/models/marts/fct_orders.sql b/models/marts/fct_orders.sql
 index 05dde0a..bf92c90 100644
---- a/dbt_project/models/marts/fct_orders.sql
-+++ b/dbt_project/models/marts/fct_orders.sql
+--- a/models/marts/fct_orders.sql
++++ b/models/marts/fct_orders.sql
 @@ -3,6 +3,7 @@ with payments as (
          order_id,
          sum(amount) as amount
@@ -10,10 +10,10 @@ index 05dde0a..bf92c90 100644
      group by order_id
  )
  
-diff --git a/dbt_project/models/marts/fct_orders.yml b/dbt_project/models/marts/fct_orders.yml
+diff --git a/models/marts/fct_orders.yml b/models/marts/fct_orders.yml
 index 35df592..215885c 100644
---- a/dbt_project/models/marts/fct_orders.yml
-+++ b/dbt_project/models/marts/fct_orders.yml
+--- a/models/marts/fct_orders.yml
++++ b/models/marts/fct_orders.yml
 @@ -2,10 +2,41 @@ version: 2
  
  models:
