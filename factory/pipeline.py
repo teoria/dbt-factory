@@ -124,6 +124,10 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
 
 
 def run(ticket_id, *args, **kwargs):
+    # The factory commits and merges, so never let git fall through to a repository further up.
+    top = git("rev-parse", "--show-toplevel", check=False)
+    if not top or not ROOT.samefile(top):
+        raise Stop("This folder is not its own git repository yet. Run ./factory.sh setup first.")
     try:
         return _run(ticket_id, *args, **kwargs)
     except Stop as e:
@@ -140,7 +144,8 @@ def finish(state, status, note):
     (run_dir(state["id"]) / "review.md").write_text(review(state))
     say(f"  -> {status}: {note}")
     if status == "awaiting_approval":
-        say(f"     read .factory/runs/{state['id']}/review.md, then: ./factory.sh approve {state['id']} --by YOU")
+        say(f"     read it: uv run factory review {state['id']}")
+        say(f"     then: uv run factory approve {state['id']} --by YOU")
     return state
 
 
@@ -171,6 +176,14 @@ def review(s):
     if s.get("commit"):
         md += ["## Code", "", "```diff", git("diff", s["base"], s["commit"]), "```", ""]
     return "\n".join(md)
+
+
+def read_review(ticket_id):
+    load_run(ticket_id)
+    f = run_dir(ticket_id) / "review.md"
+    if not f.exists():
+        raise Stop(f"{ticket_id} has no review page, because its run did not finish.")
+    return f.read_text()
 
 
 def approve(ticket_id, by):

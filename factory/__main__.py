@@ -1,4 +1,6 @@
+"""The `factory` command: uv run factory --help"""
 import argparse
+import os
 import sys
 
 from . import pipeline
@@ -6,35 +8,56 @@ from .util import Stop
 
 
 def main():
-    p = argparse.ArgumentParser(prog="factory.sh", description="Turn data tickets into checked dbt changes.")
-    sub = p.add_subparsers(dest="cmd", required=True)
-    r = sub.add_parser("run", help="work on a ticket")
-    r.add_argument("ticket")
-    r.add_argument("--agent", choices=["claude", "replay"], default="claude")
-    r.add_argument("--record", action="store_true", help="save the sessions so they can be replayed")
-    r.add_argument("--no-ship", action="store_true", help="stop before shipping a low-risk change")
-    a = sub.add_parser("approve", help="approve a waiting change and ship it")
-    a.add_argument("ticket")
-    a.add_argument("--by", required=True)
-    s = sub.add_parser("ship", help="ship a change that is ready")
-    s.add_argument("ticket")
-    w = sub.add_parser("watch", help="test new raw data and open draft tickets for failures")
-    w.add_argument("--raw", default="raw_data")
-    sub.add_parser("status", help="list runs")
+    p = argparse.ArgumentParser(prog="factory", description="Turn data tickets into checked dbt changes.")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
+
+    def command(name, text, ticket=True):
+        c = sub.add_parser(name, help=text, description=text)
+        if ticket:
+            c.add_argument("ticket", metavar="TICKET", help="for example DATA-101")
+        return c
+
+    command("demo", "replay the three example tickets, for free", ticket=False)
+    c = command("run", "work on a ticket with Claude")
+    c.add_argument("--agent", choices=["claude", "replay"], default="claude")
+    c.add_argument("--record", action="store_true", help="save the sessions so they can be replayed")
+    c.add_argument("--no-ship", action="store_true", help="stop before shipping a low-risk change")
+    c = command("replay", "replay a recorded ticket, for free")
+    c.add_argument("--no-ship", action="store_true", help="stop before shipping a low-risk change")
+    command("review", "show what an approver needs to know")
+    c = command("approve", "approve a waiting change and ship it")
+    c.add_argument("--by", required=True, metavar="NAME", help="who approves")
+    command("ship", "ship a change that is ready")
+    c = command("watch", "test new raw data and open draft tickets for failures", ticket=False)
+    c.add_argument("--raw", default="raw_data", metavar="FOLDER", help="for example raw_data_incident")
+    command("status", "list every run", ticket=False)
+
     o = p.parse_args()
     try:
-        if o.cmd == "run":
-            pipeline.run(o.ticket, o.agent, o.record, not o.no_ship)
-        elif o.cmd == "approve":
-            pipeline.approve(o.ticket, o.by)
-        elif o.cmd == "ship":
-            pipeline.ship(o.ticket)
-        elif o.cmd == "watch":
-            pipeline.watch(o.raw)
-        else:
-            pipeline.status()
+        match o.cmd:
+            case "demo":
+                for ticket in ("DATA-101", "DATA-102", "DATA-103"):
+                    pipeline.run(ticket, "replay")
+            case "run":
+                pipeline.run(o.ticket, o.agent, o.record, not o.no_ship)
+            case "replay":
+                pipeline.run(o.ticket, "replay", auto_ship=not o.no_ship)
+            case "review":
+                print(pipeline.read_review(o.ticket), flush=True)
+            case "approve":
+                pipeline.approve(o.ticket, o.by)
+            case "ship":
+                pipeline.ship(o.ticket)
+            case "watch":
+                pipeline.watch(o.raw)
+            case "status":
+                pipeline.status()
     except Stop as e:
         sys.exit(f"Stopped: {e}")
+    except BrokenPipeError:
+        # The reader closed early, as `| head` does. Keep Python from complaining again at exit.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
 
-main()
+if __name__ == "__main__":
+    main()
