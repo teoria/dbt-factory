@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -80,6 +81,21 @@ def test_low_risk_ticket_ships_by_itself(factory):
     out, run = factory.run("DATA-101")
     assert run["status"] == "shipped", out
     assert (factory.root / MARTS / "fct_customer_orders.sql").exists()
+
+
+def test_demo_and_review_commands(factory):
+    out = factory.cli("demo")
+    assert "shipped to main" in out and "awaiting_approval" in out and "needs_human" in out
+    assert "# DATA-102" in factory.cli("review", "DATA-102")
+    assert "has not been run yet" in factory.cli("review", "DATA-999")
+
+
+def test_never_touches_a_repository_further_up(factory):
+    inner = factory.root / "inner"
+    shutil.copytree(factory.root, inner, ignore=shutil.ignore_patterns(".git", "inner"))
+    out = Factory.cli(SimpleNamespace(root=inner), "replay", "DATA-101")
+    assert "not its own git repository" in out
+    assert "factory/" not in factory.git("branch")
 
 
 def test_second_ticket_builds_on_the_first(factory):
