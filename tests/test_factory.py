@@ -15,8 +15,12 @@ MARTS = "dbt_project/models/marts/"
 class Factory:
     def __init__(self, root):
         self.root = root
-        for item in ("dbt_project", "factory", "raw_data", "raw_data_incident", "recordings", "tickets",
-                     "policy.yml", "AGENT_RULES.md", ".sqlfluff", ".gitignore"):
+        # The recordings fit the sample project as it was in the first commit, before any ticket shipped.
+        first = subprocess.check_output(["git", "rev-list", "--max-parents=0", "HEAD"], cwd=REPO, text=True).split()[-1]
+        sample = subprocess.run(["git", "archive", first, "dbt_project", "raw_data", "raw_data_incident",
+                                 "recordings", "tickets"], cwd=REPO, capture_output=True, check=True).stdout
+        subprocess.run(["tar", "-x", "-C", str(root)], input=sample, check=True)
+        for item in ("factory", "policy.yml", "AGENT_RULES.md", ".sqlfluff", ".gitignore"):
             src = REPO / item
             shutil.copytree(src, root / item) if src.is_dir() else shutil.copy(src, root / item)
         self.git("init", "-q", "-b", "main")

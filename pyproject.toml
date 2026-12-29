@@ -1,0 +1,21 @@
+[project]
+name = "dbt-factory"
+version = "0.1.0"
+description = "A small ASDLC factory for dbt and data tasks"
+requires-python = ">=3.13"
+dependencies = [
+    "dbt-core==1.12.8",
+    "dbt-duckdb==1.12.0",
+    "duckdb==2.0.1",
+    "sqlfluff==4.6.1",
+    "pyyaml==6.0.5",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "pytest-xdist==3.8.0",
+]
+
+[tool.uv]
+package = false

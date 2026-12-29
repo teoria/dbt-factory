@@ -4,7 +4,7 @@ A small, working ASDLC factory for data work. A ticket goes in. Agents plan, bui
 
 ## Try it
 
-You need Python 3.13+ and git.
+You need [uv](https://docs.astral.sh/uv/) and git. uv installs Python 3.13 if you don't have it, and the exact package versions in `uv.lock`.
 
 ```bash
 ./factory.sh setup
@@ -56,8 +56,9 @@ Each run leaves a one-page summary for the reviewer in `.factory/runs/TICKET/rev
 | `factory/gates.py` | The checks. Add one by writing a function and listing it in `GATES` |
 | `factory/agent.py` | The prompts and how Claude is started |
 | `dbt_project/` | The sample project |
+| `pyproject.toml` | Python dependencies. Change them with `uv add` and `uv remove`, then commit `uv.lock` too |
 
-Run the tests with `.venv/bin/python -m pytest -n 4 tests`. Most of them play a careless or hostile agent and check that it gets stopped.
+Run the tests with `uv run pytest -n 4 tests`. Most of them play a careless or hostile agent and check that it gets stopped.
 
 ## Before you use it on real data
 
