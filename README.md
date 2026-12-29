@@ -9,9 +9,11 @@ An ASDLC factory you install in a dbt project. You write a ticket. Agents plan, 
 You need [uv](https://docs.astral.sh/uv/), git, and [Claude Code](https://code.claude.com/docs/en/setup) signed in. The dbt project must be committed to git. It can be the whole repository or a folder in one.
 
 ```bash
-uv add git+https://github.com/teoria/dbt-factory
+uv add dbt-factory
 uv run factory init
 ```
+
+For the newest code that is not released yet, use `uv add git+https://github.com/teoria/dbt-factory`.
 
 If the project has no `pyproject.toml` yet, run `uv init --bare` first. `init` adds these files and never overwrites one you have:
 
@@ -65,6 +67,13 @@ uv run pytest -n 4 tests
 
 The tests run the real factory on `tests/project`, with recorded sessions standing in for Claude. Many of them play a careless or hostile agent and check that it gets stopped. The checks are in `src/dbt_factory/gates.py`, and the prompts are in `src/dbt_factory/agent.py`.
 
+### Release a version
+
+1. Run `uv version --bump patch` (or `minor`), then commit and merge the change.
+2. On the updated `main`, tag it: `git tag v0.2.1 && git push origin v0.2.1`, with your version.
+
+The tag starts `.github/workflows/release.yml`. It runs the tests, checks that the tag matches the version, and publishes to PyPI. PyPI never accepts the same version twice.
+
 ## Before you use it on real data
 
 - **Isolation.** Agents have no shell, dbt runs without your credentials, and DuckDB cannot open files or the network. With a real warehouse, use a container and a role that can only write to a development schema.
@@ -72,3 +81,7 @@ The tests run the real factory on `tests/project`, with recorded sessions standi
 - **Comparison.** Whole tables are compared in memory. On large tables, compare in the warehouse by key.
 - **Personal data.** The check looks for telling column names and email-like values. It will miss a renamed phone or name column.
 - **Merging.** Low-risk changes merge without a person. Use `uv run factory run TICKET --no-ship` to stop that.
+
+## License
+
+[MIT](https://github.com/teoria/dbt-factory/blob/main/LICENSE). This project is not affiliated with dbt Labs or Anthropic.
