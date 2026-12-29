@@ -4,6 +4,20 @@ version = "0.2.0"
 description = "Turn data tickets into checked dbt changes with AI agents"
 readme = "README.md"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "teoria" }]
+keywords = ["dbt", "duckdb", "data-engineering", "ai-agents", "claude"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Database",
+]
 dependencies = [
     "dbt-core>=1.10",
     "dbt-duckdb>=1.10",
@@ -11,6 +25,11 @@ dependencies = [
     "sqlfluff>=4.0",
     "pyyaml>=6.0",
 ]
+
+[project.urls]
+Repository = "https://github.com/teoria/dbt-factory"
+Issues = "https://github.com/teoria/dbt-factory/issues"
+Example = "https://github.com/teoria/dbt-factory-example"
 
 [project.scripts]
 factory = "dbt_factory.__main__:main"
