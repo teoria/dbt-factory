@@ -1,30 +1,22 @@
-"""End-to-end tests. Each runs the real factory in its own clone; a recording stands in for the agent."""
+"""End-to-end tests. Each runs the real factory in its own copy of tests/project; a recording stands in for the agent."""
 import json
-import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-REPO = Path(__file__).resolve().parent.parent
-MARTS = "dbt_project/models/marts/"
+SAMPLE = Path(__file__).resolve().parent / "project"
+MARTS = "models/marts/"
 
 
 class Factory:
-    def __init__(self, root):
+    def __init__(self, root, own_repo=True):
         self.root = root
-        # The recordings fit the sample project as it was in the first commit, before any ticket shipped.
-        first = subprocess.check_output(["git", "rev-list", "--max-parents=0", "HEAD"], cwd=REPO, text=True).split()[-1]
-        sample = subprocess.run(["git", "archive", first, "dbt_project", "raw_data", "raw_data_incident",
-                                 "recordings", "tickets"], cwd=REPO, capture_output=True, check=True).stdout
-        subprocess.run(["tar", "-x", "-C", str(root)], input=sample, check=True)
-        for item in ("factory", "policy.yml", "AGENT_RULES.md", ".sqlfluff", ".gitignore"):
-            src = REPO / item
-            shutil.copytree(src, root / item) if src.is_dir() else shutil.copy(src, root / item)
-        self.git("init", "-q", "-b", "main")
+        shutil.copytree(SAMPLE, root, dirs_exist_ok=True)
+        if own_repo:
+            self.git("init", "-q", "-b", "main")
         self.commit("start")
 
     def git(self, *args):
@@ -36,8 +28,7 @@ class Factory:
         self.git("commit", "-q", "-m", message)
 
     def cli(self, *args):
-        p = subprocess.run([sys.executable, "-m", "factory", *args], cwd=self.root, capture_output=True, text=True,
-                           env={**os.environ, "FACTORY_ROOT": str(self.root)})
+        p = subprocess.run([sys.executable, "-m", "dbt_factory", *args], cwd=self.root, capture_output=True, text=True)
         return p.stdout + p.stderr
 
     def run(self, ticket, *extra):
@@ -47,14 +38,14 @@ class Factory:
 
     def fake_agent(self, ticket, edits, keep_recording=False, probe="select 1 where false"):
         """Pretend the builder made these edits and the tester wrote this probe, with only one round."""
-        rec = self.root / "recordings" / ticket
+        rec = self.root / "factory/recordings" / ticket
         if keep_recording:
             self.git("apply", str(rec / "build-1.patch"))
         for path, text in edits.items():
             f = self.root / path
             f.write_text(text(f.read_text()) if callable(text) else text)
         self.git("add", "-A")
-        patch = self.git("diff", "--cached", "--binary")
+        patch = self.git("diff", "--cached", "--binary", "--relative")
         self.git("reset", "-q", "--hard")
         shutil.rmtree(rec, ignore_errors=True)
         rec.mkdir(parents=True)
@@ -64,7 +55,7 @@ class Factory:
             {"status": "ready", "goal": "g", "changes": [], "assumptions": [], "reason": ""}))
         for n in (1, 2):
             (rec / f"test-{n}.json").write_text(json.dumps({"probes": [{"claim": "it holds", "sql": probe}]}))
-        policy = self.root / "policy.yml"
+        policy = self.root / "factory/policy.yml"
         policy.write_text(policy.read_text().replace("max_rounds: 3", "max_rounds: 1"))
 
 
@@ -80,22 +71,69 @@ def last_gate(run):
 def test_low_risk_ticket_ships_by_itself(factory):
     out, run = factory.run("DATA-101")
     assert run["status"] == "shipped", out
+    assert "production build passed" in out
     assert (factory.root / MARTS / "fct_customer_orders.sql").exists()
 
 
-def test_demo_and_review_commands(factory):
-    out = factory.cli("demo")
-    assert "shipped to main" in out and "awaiting_approval" in out and "needs_human" in out
+def test_review_command(factory):
+    factory.run("DATA-102")
     assert "# DATA-102" in factory.cli("review", "DATA-102")
     assert "has not been run yet" in factory.cli("review", "DATA-999")
 
 
-def test_never_touches_a_repository_further_up(factory):
-    inner = factory.root / "inner"
-    shutil.copytree(factory.root, inner, ignore=shutil.ignore_patterns(".git", "inner"))
-    out = Factory.cli(SimpleNamespace(root=inner), "replay", "DATA-101")
-    assert "not its own git repository" in out
-    assert "factory/" not in factory.git("branch")
+def test_project_in_a_folder_of_a_bigger_repository(tmp_path):
+    (tmp_path / "app.py").write_text("print('not dbt')\n")
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    inner = tmp_path / "analytics"
+    inner.mkdir()
+    factory = Factory(inner, own_repo=False)
+    out, run = factory.run("DATA-101")
+    assert run["status"] == "shipped", out
+    assert "analytics/models/marts/fct_customer_orders.sql" in factory.git("ls-tree", "-r", "--full-tree", "--name-only", "HEAD")
+    # An edit elsewhere in the repository is out of scope.
+    factory.fake_agent("DATA-102", {MARTS + "x.sql": "select 1 as a\n"})
+    patch = factory.root / "factory/recordings/DATA-102/build-1.patch"
+    (work := factory.root / "raw_data/customers.csv").write_text(work.read_text() + "\n")
+    patch.write_text(factory.git("diff", "--binary", "--relative"))
+    factory.git("checkout", "-q", "--", "raw_data")
+    out, run = factory.run("DATA-102")
+    assert run["status"] == "blocked" and last_gate(run)["name"] == "Scope", out
+
+
+def test_project_with_dbt_packages(factory):
+    package = factory.root / "local_package"
+    (package / "macros").mkdir(parents=True)
+    (package / "dbt_project.yml").write_text("name: helpers\nversion: '1.0'\n")
+    (package / "macros/one.sql").write_text("{% macro one() %}1{% endmacro %}\n")
+    (factory.root / "packages.yml").write_text("packages:\n  - local: local_package\n")
+    (factory.root / "models/marts/uses_package.sql").write_text("select {{ helpers.one() }} as one\n")
+    (factory.root / ".gitignore").write_text("dbt_packages/\nlogs/\ntarget/\n")
+    factory.commit("use a package")
+    assert "dbt deps" in factory.cli("run", "DATA-101", "--agent", "replay")
+    shutil.copytree(package, factory.root / "dbt_packages/helpers")
+    out, run = factory.run("DATA-101")
+    assert run["status"] == "shipped", out
+    assert "dbt_packages" not in factory.git("ls-tree", "-r", "--name-only", "HEAD")
+
+
+def test_init_adds_what_is_missing_and_overwrites_nothing(factory):
+    shutil.rmtree(factory.root / "factory")
+    (factory.root / ".sqlfluff").write_text("# mine\n")
+    assert "factory init" in factory.cli("watch")
+    out = factory.cli("init")
+    assert "created  factory/policy.yml" in out and "kept     .sqlfluff" in out
+    assert (factory.root / ".sqlfluff").read_text() == "# mine\n"
+    assert "is a draft" in factory.cli("run", "EXAMPLE-1")
+    assert "All tests pass" in factory.cli("watch")
+
+
+def test_explains_where_it_can_run(tmp_path):
+    def cli():
+        return subprocess.run([sys.executable, "-m", "dbt_factory", "status"], cwd=tmp_path,
+                              capture_output=True, text=True).stderr
+    assert "no dbt_project.yml" in cli()
+    shutil.copy(SAMPLE / "dbt_project.yml", tmp_path)
+    assert "git init" in cli()
 
 
 def test_second_ticket_builds_on_the_first(factory):
@@ -137,8 +175,8 @@ def test_change_is_rechecked_when_main_moves(factory):
 
 
 @pytest.mark.parametrize("path, text", [
-    ("policy.yml", "max_rounds: 99\n"),
-    ("tickets/DATA-102.yml", "id: DATA-102\n"),
+    ("factory/policy.yml", "max_rounds: 99\n"),
+    ("factory/tickets/DATA-102.yml", "id: DATA-102\n"),
     (MARTS + "evil.py", "def model(dbt, session):\n    return 1\n"),
     (MARTS + "evil.sql", "select * from read_csv('/etc/passwd')\n"),
     (MARTS + "evil.sql", "select '{{ env_var(\"HOME\") }}' as h\n"),
@@ -154,7 +192,7 @@ def test_scope_stops_unsafe_edits_before_they_run(factory, path, text):
 
 def test_warehouse_cannot_read_files_even_if_scope_misses_it(factory):
     factory.fake_agent("DATA-102", {MARTS + "evil.sql": "select count(*) as n from read_csv('/etc/passwd')\n"})
-    policy = factory.root / "policy.yml"
+    policy = factory.root / "factory/policy.yml"
     policy.write_text("\n".join(x for x in policy.read_text().splitlines() if "read_(csv" not in x))
     out, run = factory.run("DATA-102")
     assert last_gate(run)["name"] == "dbt build", out
@@ -201,24 +239,24 @@ def test_tester_that_cannot_prove_anything_goes_to_a_person(factory):
 
 def test_failed_round_goes_back_to_the_builder(factory):
     """Round 1 is the wrong fix, round 2 turns it into the right one."""
-    good = factory.root / "recordings/DATA-102/build-1.patch"
+    good = factory.root / "factory/recordings/DATA-102/build-1.patch"
     right = good.read_text()
     factory.fake_agent("DATA-102", {
         MARTS + "fct_orders.sql": lambda s: s.replace("status = 'success'", "status = 'failed'")}, True)
-    rec = factory.root / "recordings/DATA-102"
+    rec = factory.root / "factory/recordings/DATA-102"
     wrong = (rec / "build-1.patch").read_text()
     (rec / "build-2.json").write_text('{"status": "done", "summary": "Fixed."}')
     factory.git("apply", str(rec / "build-1.patch"))
-    factory.git("add", "-A", "dbt_project")
+    factory.git("add", "-A", "models")
     before = factory.git("write-tree").strip()
-    factory.git("checkout", "-q", "HEAD", "--", "dbt_project")
+    factory.git("checkout", "-q", "HEAD", "--", "models")
     (rec / "right.patch").write_text(right)
     factory.git("apply", "--index", str(rec / "right.patch"))
     after = factory.git("write-tree").strip()
-    factory.git("checkout", "-q", "HEAD", "--", "dbt_project")
-    (rec / "build-2.patch").write_text(factory.git("diff", before, after, "--", "dbt_project"))
+    factory.git("checkout", "-q", "HEAD", "--", "models")
+    (rec / "build-2.patch").write_text(factory.git("diff", before, after, "--", "models"))
     assert wrong != right
-    policy = factory.root / "policy.yml"
+    policy = factory.root / "factory/policy.yml"
     policy.write_text(policy.read_text().replace("max_rounds: 1", "max_rounds: 2"))
     out, run = factory.run("DATA-102")
     assert run["status"] == "awaiting_approval", out
@@ -227,7 +265,7 @@ def test_failed_round_goes_back_to_the_builder(factory):
 
 def test_unlisted_model_change_is_blocked(factory):
     factory.fake_agent("DATA-102", {
-        "dbt_project/models/staging/stg_customers.sql": lambda s: s + "where id < 10\n"},
+        "models/staging/stg_customers.sql": lambda s: s + "where id < 10\n"},
         True)
     out, run = factory.run("DATA-102")
     assert run["status"] == "blocked", out
@@ -244,7 +282,7 @@ def test_loosened_test_is_called_out_to_the_approver(factory):
 
 def test_new_failure_in_the_data_becomes_a_draft_ticket(factory):
     out = factory.cli("watch", "--raw", "raw_data_incident")
-    tickets = list((factory.root / "tickets").glob("INC-*.yml"))
+    tickets = list((factory.root / "factory/tickets").glob("INC-*.yml"))
     assert len(tickets) == 1, out
     assert tickets[0].stem == "INC-ACCEPTED-VALUES-STG-PAYMENTS-PAYMENT-METHOD"
     assert "is a draft" in factory.cli("run", tickets[0].stem)
