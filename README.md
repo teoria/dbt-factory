@@ -95,6 +95,32 @@ uv run factory approve DATA-102 --by YOUR_NAME
 
 An approved change is merged into your current local branch. **Nothing is pushed.** That stays up to you.
 
+## Incidents
+
+`watch` runs your models and tests on new raw data and writes a draft ticket for each failure:
+
+```bash
+uv run factory watch --raw raw_data_incident
+```
+
+```yaml
+id: INC-ACCEPTED-VALUES-STG-PAYMENTS-PAYMENT-METHOD
+title: accepted_values stg_payments payment_method fails on new data
+type: incident
+status: draft
+problem: 'The dbt check `accepted_values stg_payments payment_method` fails on new raw data. ...'
+fixes: accepted_values stg_payments payment_method   # the failing check
+raw_data: raw_data_incident                          # the data it failed on
+decision: ''                                         # you write this
+may_change: []
+done_when: []
+```
+
+- **If the data is wrong**, fix it at its source and delete the ticket.
+- **If the models are wrong**, write the right behaviour under `decision`, such as "Pix is a real payment method. Treat it like the others." List the models whose data may change, set `status: ready`, and run it like any other ticket.
+
+The failing check is the proof, so `done_when` is optional here. The factory works on the data that failed. The check must pass there without being removed, nothing else may get worse, and your usual raw data must still build. Keep the folder in `raw_data` until the ticket is done.
+
 ## Commands
 
 Put `uv run` before each one.
@@ -107,7 +133,7 @@ Put `uv run` before each one.
 | `factory review TICKET` | Shows what an approver needs to know |
 | `factory approve TICKET --by NAME` | Approves a waiting change and ships it |
 | `factory ship TICKET` | Ships a low-risk change that `--no-ship` held back |
-| `factory watch --raw FOLDER` | Tests new raw data, and writes a draft ticket for each failure |
+| `factory watch --raw FOLDER` | Tests new raw data, and writes a draft [incident ticket](#incidents) for each failure |
 | `factory status` | Lists every run with its result and cost |
 
 `run --record` saves the agents' answers, and `replay TICKET` runs them again without calling Claude.
@@ -121,7 +147,7 @@ A run ends in one of these states:
 | `awaiting_approval` | Passed, but something risky changed | Review it, then approve it or leave it |
 | `needs_human` | The ticket breaks a rule, is unclear, or proves nothing | Fix the ticket and run it again |
 | `blocked` | Still failing after the last round | Read the review, then fix the ticket or the rules |
-| `error` | Something outside the ticket stopped it | Read the message and run it again |
+| `error` | Something outside the ticket stopped it, such as a timeout | Read the message and run it again |
 
 ## How it works
 
@@ -134,7 +160,7 @@ ticket -> plan -> build -> checks -> independent test -> risk -> ship -> watch
 ticket <-------------------------------------------------------------------+
 ```
 
-1. **Ticket.** The factory runs your `done_when` queries before any work starts. If none of them fails, the ticket proves nothing and goes back to you.
+1. **Ticket.** The factory runs your `done_when` queries before any work starts. If none of them fails, the ticket proves nothing and goes back to you. An incident ticket is proved by its failing dbt check instead.
 2. **Plan.** An agent that can only read says what will change, and lists what it took for granted.
 3. **Build.** A new agent edits files in a separate git worktree. It has no shell.
 4. **Checks.** These run in order, and the first failure goes back to the builder:
