@@ -95,6 +95,16 @@ uv run factory approve DATA-102 --by YOUR_NAME
 
 An approved change is merged into your current local branch. **Nothing is pushed.** That stays up to you.
 
+### Start from a Jira issue
+
+Copy the issue's text, with its key on the first line, into a file. Or paste it when the command asks.
+
+```bash
+uv run factory from-jira issue.txt
+```
+
+An agent reads your project and drafts `factory/tickets/DATA-104.yml`, including the SQL checks. The top of the file lists what Jira leaves open, and what each check does on today's data. **It is always a draft.** Answer the questions, read the SQL, then set `status: ready`. If the key is not on the first line, add `--id DATA-104`. The text you paste is sent to Claude. This does not connect to Jira.
+
 ## Incidents
 
 `watch` runs your models and tests on new raw data and writes a draft ticket for each failure:
@@ -128,6 +138,7 @@ Put `uv run` before each one.
 | Command | What it does |
 |---|---|
 | `factory init` | Adds the factory's files to a dbt project |
+| `factory from-jira FILE` | Turns the text of a Jira issue into a draft ticket |
 | `factory run TICKET` | Works on a ticket, and ships it if it is low risk |
 | `factory run TICKET --no-ship` | The same, but never ships by itself |
 | `factory review TICKET` | Shows what an approver needs to know |
