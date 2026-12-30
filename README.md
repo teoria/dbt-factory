@@ -105,6 +105,32 @@ uv run factory from-jira issue.txt
 
 An agent reads your project and drafts `factory/tickets/DATA-104.yml`, including the SQL checks. The top of the file lists what Jira leaves open, and what each check does on today's data. **It is always a draft.** Answer the questions, read the SQL, then set `status: ready`. If the key is not on the first line, add `--id DATA-104`. The text you paste is sent to Claude. This does not connect to Jira.
 
+## Incidents
+
+`watch` runs your models and tests on new raw data and writes a draft ticket for each failure:
+
+```bash
+uv run factory watch --raw raw_data_incident
+```
+
+```yaml
+id: INC-ACCEPTED-VALUES-STG-PAYMENTS-PAYMENT-METHOD
+title: accepted_values stg_payments payment_method fails on new data
+type: incident
+status: draft
+problem: 'The dbt check `accepted_values stg_payments payment_method` fails on new raw data. ...'
+fixes: accepted_values stg_payments payment_method   # the failing check
+raw_data: raw_data_incident                          # the data it failed on
+decision: ''                                         # you write this
+may_change: []
+done_when: []
+```
+
+- **If the data is wrong**, fix it at its source and delete the ticket.
+- **If the models are wrong**, write the right behaviour under `decision`, such as "Pix is a real payment method. Treat it like the others." List the models whose data may change, set `status: ready`, and run it like any other ticket.
+
+The failing check is the proof, so `done_when` is optional here. The factory works on the data that failed. The check must pass there without being removed, nothing else may get worse, and your usual raw data must still build. Keep the folder in `raw_data` until the ticket is done.
+
 ## Commands
 
 Put `uv run` before each one.
@@ -118,7 +144,7 @@ Put `uv run` before each one.
 | `factory review TICKET` | Shows what an approver needs to know |
 | `factory approve TICKET --by NAME` | Approves a waiting change and ships it |
 | `factory ship TICKET` | Ships a low-risk change that `--no-ship` held back |
-| `factory watch --raw FOLDER` | Tests new raw data, and writes a draft ticket for each failure |
+| `factory watch --raw FOLDER` | Tests new raw data, and writes a draft [incident ticket](#incidents) for each failure |
 | `factory load-raw` | Copies the raw CSV files to Athena, once |
 | `factory status` | Lists every run with its result and cost |
 
@@ -133,7 +159,7 @@ A run ends in one of these states:
 | `awaiting_approval` | Passed, but something risky changed | Review it, then approve it or leave it |
 | `needs_human` | The ticket breaks a rule, is unclear, or proves nothing | Fix the ticket and run it again |
 | `blocked` | Still failing after the last round | Read the review, then fix the ticket or the rules |
-| `error` | Something outside the ticket stopped it | Read the message and run it again |
+| `error` | Something outside the ticket stopped it, such as a timeout | Read the message and run it again |
 
 ## How it works
 
@@ -146,7 +172,7 @@ ticket -> plan -> build -> checks -> independent test -> risk -> ship -> watch
 ticket <-------------------------------------------------------------------+
 ```
 
-1. **Ticket.** The factory runs your `done_when` queries before any work starts. If none of them fails, the ticket proves nothing and goes back to you.
+1. **Ticket.** The factory runs your `done_when` queries before any work starts. If none of them fails, the ticket proves nothing and goes back to you. An incident ticket is proved by its failing dbt check instead.
 2. **Plan.** An agent that can only read says what will change, and lists what it took for granted.
 3. **Build.** A new agent edits files in a separate git worktree. It has no shell.
 4. **Checks.** These run in order, and the first failure goes back to the builder:
@@ -169,7 +195,7 @@ Experimental. Run `uv add 'dbt-factory[athena]'`, then:
 2. Point your dbt sources at the `raw_schema` you chose, and set `dialect = athena` in `.sqlfluff`.
 3. Run `uv run factory load-raw` to copy the sample CSV files, or use a schema that already has tables.
 
-Tickets still say `raw.orders` and `main_marts.fct_orders`, in Athena SQL. Each build gets its own schemas, named after `schema_prefix`, and they are removed when the run ends. `from-jira` builds the project once to try the checks, and removes its schemas too. Shipping builds `<schema_prefix>__prod_*`.
+Tickets still say `raw.orders` and `main_marts.fct_orders`, in Athena SQL. Each build gets its own schemas, named after `schema_prefix`, and they are removed when the run ends. `from-jira` builds the project once to try the checks, and removes its schemas too. `watch` reads the raw schema as it is now, so `--raw` and a ticket's own `raw_data` folder only work with DuckDB. Shipping builds `<schema_prefix>__prod_*`.
 
 Athena has no sandbox like DuckDB's. The factory reads the compiled SQL and refuses tables outside the build before it runs anything, but dbt still uses your AWS credentials. Use a profile that can only reach the factory's schemas and folder, and a workgroup with a limit on data scanned.
 

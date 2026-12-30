@@ -141,3 +141,31 @@ def test_drafting_uses_the_engine_and_cleans_up(tmp_path, monkeypatch, fails):
     assert cleaned == ["drafts/DATA-105"]
     assert "Other SQL queries" in prompts[0] and "Use its rules." in prompts[0] and "DuckDB queries" not in prompts[0]
     assert "raw.orders (id " in prompts[0]
+
+
+def test_only_a_missing_table_counts_as_absent(athena):
+    assert athena.absent(Exception("TABLE_NOT_FOUND: line 1:15: Table 'awsdatacatalog.poc.x' does not exist"))
+    assert not athena.absent(Exception("COLUMN_NOT_FOUND: line 1:8: Column 'x' cannot be resolved"))
+
+
+def test_a_ticket_cannot_bring_its_own_raw_data(tmp_path, monkeypatch):
+    """Athena reads one raw schema, so a run on another folder would quietly test the wrong data."""
+    import yaml
+
+    from dbt_factory import pipeline, util
+    from test_factory import Factory
+    root = Factory(tmp_path).root
+    ticket = root / "factory/tickets/DATA-101.yml"
+    ticket.write_text(yaml.safe_dump({**yaml.safe_load(ticket.read_text()), "raw_data": "raw_data_incident"}))
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(engines.DuckDB, "name", "Athena (Trino)")
+    for f in (engines.engine, util.project):
+        f.cache_clear()
+    try:
+        with pytest.raises(util.Stop, match="own raw_data"):
+            pipeline.run("DATA-101", "replay")
+        with pytest.raises(util.Stop, match="--raw only"):
+            pipeline.watch("raw_data_incident")
+    finally:
+        for f in (engines.engine, util.project):
+            f.cache_clear()

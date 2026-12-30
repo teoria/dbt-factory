@@ -14,6 +14,9 @@ SOURCES = {"model-paths": "models", "seed-paths": "seeds", "test-paths": "tests"
            "snapshot-paths": "snapshots", "analysis-paths": "analyses"}
 
 
+DBT_TIMEOUT = 600  # seconds, unless the policy says otherwise
+
+
 class Stop(Exception):
     """An expected reason to stop, shown to the person without a traceback."""
 
@@ -69,23 +72,30 @@ def clean_env():
     return {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
 
 
-def dbt(command, folder: Path, out: Path):
+def dbt(command, folder: Path, out: Path, *options):
     """Run dbt on the tables that belong to this folder."""
     from .engines import engine
     out.mkdir(parents=True, exist_ok=True)
     (out / "profiles.yml").write_text(
         yaml.safe_dump({project().profile: {"target": "factory", "outputs": {"factory": engine().profile(out)}}}))
-    limit = policy().get("dbt_timeout_seconds", 600)
+    limit = policy().get("dbt_timeout_seconds", DBT_TIMEOUT)
     try:
         p = subprocess.run(
             [str(Path(sys.executable).parent / "dbt"), "--no-use-colors", command,
              "--project-dir", str(folder), "--profiles-dir", str(out),
-             "--target-path", str(out / "target"), "--log-path", str(out / "logs")],
+             "--target-path", str(out / "target"), "--log-path", str(out / "logs"), *options],
             env=clean_env(), capture_output=True, text=True, timeout=limit)
     except subprocess.TimeoutExpired:
-        raise Stop(f"dbt {command} took over {limit} seconds. Raise dbt_timeout_seconds in factory/policy.yml.")
+        raise Stop(f"dbt {command} took longer than {limit} seconds and was stopped. "
+                   "Raise dbt_timeout_seconds in factory/policy.yml if it needs more.")
     return p.returncode == 0, p.stdout + p.stderr
 
 
 def manifest(out: Path):
     return json.loads((out / "target/manifest.json").read_text())
+
+
+def dbt_results(out: Path):
+    """What each node did in the last dbt command, or None if dbt could not start."""
+    f = out / "target/run_results.json"
+    return json.loads(f.read_text())["results"] if f.exists() else None

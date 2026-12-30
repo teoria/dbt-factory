@@ -1,5 +1,6 @@
 """End-to-end tests. Each runs the real factory in its own copy of tests/project; a recording stands in for the agent."""
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -78,7 +79,10 @@ def test_low_risk_ticket_ships_by_itself(factory):
 
 def test_review_command(factory):
     factory.run("DATA-102")
-    assert "# DATA-102" in factory.cli("review", "DATA-102")
+    assert "**awaiting_approval**" in factory.cli("review", "DATA-102")
+    factory.cli("approve", "DATA-102", "--by", "Dana")
+    page = factory.cli("review", "DATA-102")
+    assert "**shipped**: Merged into main, production build passed. Approved by Dana" in page, page
     assert "has not been run yet" in factory.cli("review", "DATA-999")
 
 
@@ -342,3 +346,116 @@ def test_slow_dbt_stops_with_an_explanation(factory):
     policy.write_text(policy.read_text() + "\ndbt_timeout_seconds: 0.1\n")
     out, run = factory.run("DATA-101")
     assert run["status"] == "error" and "dbt_timeout_seconds" in out, out
+
+
+PIX = "INC-ACCEPTED-VALUES-STG-PAYMENTS-PAYMENT-METHOD"
+STAGING = "models/staging/_staging.yml"
+
+
+def accept_pix(text):
+    return text.replace("gift_card]", "gift_card, pix]")
+
+
+def incident(factory, edits, ticket=PIX, raw="raw_data_incident", **fields):
+    """Let watch write the ticket, fill it in as a person would, and run it with these edits as the fix."""
+    factory.fake_agent(ticket, edits)
+    out = factory.cli("watch", "--raw", raw)
+    f = factory.root / f"factory/tickets/{ticket}.yml"
+    assert f.exists(), out
+    f.write_text(yaml.safe_dump({**yaml.safe_load(f.read_text()), "status": "ready", "decision": "It is valid.", **fields}))
+    return factory.run(ticket)
+
+
+def test_incident_from_watch_is_fixed(factory):
+    out, run = incident(factory, {STAGING: accept_pix})
+    assert run["status"] == "awaiting_approval", out
+    assert "Existing test removed or changed" in run["note"]
+    assert run["diff"] == []
+    assert "production build passed" in factory.cli("approve", PIX, "--by", "Dana")
+    assert "All tests pass" in factory.cli("watch", "--raw", "raw_data_incident")
+    out, run = factory.run(PIX)
+    assert run["status"] == "needs_human" and "does not fail" in run["note"], out
+
+
+def test_incident_needs_a_decision(factory):
+    out, run = incident(factory, {STAGING: accept_pix}, decision="")
+    assert "needs a decision" in out and not run
+
+
+def test_incident_is_not_fixed_by_removing_the_check(factory):
+    check = """
+          - accepted_values:
+              arguments:
+                values: [credit_card, bank_transfer, gift_card]"""
+    out, run = incident(factory, {STAGING: lambda s: s.replace("data_tests:" + check, "description: x")})
+    assert run["status"] == "blocked", out
+    assert "was removed" in last_gate(run)["detail"]
+
+
+def test_incident_is_not_fixed_by_turning_the_check_into_a_warning(factory):
+    values = "                values: [credit_card, bank_transfer, gift_card]\n"
+    out, run = incident(factory, {
+        STAGING: lambda s: s.replace(values, values + "              config:\n                severity: warn\n")})
+    assert run["status"] == "blocked", out
+    assert "only warns now" in last_gate(run)["detail"]
+
+
+def test_incident_fix_that_breaks_something_else_is_blocked(factory):
+    out, run = incident(factory, {
+        STAGING: accept_pix, MARTS + "fct_orders.sql": lambda s: s.replace("coalesce(payments.amount, 0)", "nullif(payments.amount, 50)")})
+    assert run["status"] == "blocked", out
+    assert "not_null fct_orders amount: fails, and did not" in last_gate(run)["detail"]
+
+
+def test_incident_fix_must_keep_the_usual_data_working(factory):
+    (factory.root / "tests").mkdir()
+    out, run = incident(factory, {
+        STAGING: accept_pix,
+        "tests/only_new_data.sql": "select max(order_id) as last_order from {{ ref('stg_orders') }}\nhaving max(order_id) < 41\n"})
+    assert run["status"] == "blocked", out
+    assert "usual raw data" in last_gate(run)["detail"]
+
+
+def test_one_of_two_incidents_can_be_fixed_alone(factory):
+    orders = factory.root / "raw_data_incident/orders.csv"
+    orders.write_text(orders.read_text().replace("41,2,2026-07-01,completed", "41,2,2026-07-01,lost"))
+    factory.commit("a second problem in the new data")
+    out, run = incident(factory, {STAGING: accept_pix})
+    assert run["status"] == "awaiting_approval", out
+    build = next(g for g in run["rounds"][-1]["gates"] if g["name"] == "dbt build")
+    assert "Still failing, as before: accepted_values stg_orders status" in build["detail"]
+
+
+def test_incident_where_a_model_cannot_be_built(factory):
+    payments = factory.root / "raw_data_incident/payments.csv"
+    payments.write_text(payments.read_text().replace("pix,success,5000", "gift_card,success,unknown").replace("pix", "gift_card"))
+    factory.commit("an amount that is not a number")
+    # As a table, so that it fails by itself. A view would only fail when something reads it.
+    path = factory.root / "models/staging/stg_payments.sql"
+    path.write_text("{{ config(materialized='table') }}\n"
+                    + path.read_text().replace("amount_cents / 100.0", "cast(amount_cents as int) / 100.0"))
+    factory.commit("build payments as a table")
+    out, run = incident(factory, {"models/staging/stg_payments.sql": lambda s: s.replace("cast(amount", "try_cast(amount")},
+                        ticket="INC-STG-PAYMENTS")
+    assert run["status"] == "awaiting_approval", out
+    assert "fct_orders could not be built before" in run["note"]
+    assert "could not be built" in factory.cli("review", "INC-STG-PAYMENTS")
+
+
+@pytest.mark.parametrize("limit, agent, message", [
+    ("util.DBT_TIMEOUT = 0.1", "replay", "dbt build took longer"),
+    ("agent.CLAUDE_TIMEOUT = 0.1", "claude", "The plan session took longer"),
+])
+def test_timeout_ends_the_run_as_an_error(factory, limit, agent, message):
+    fake = factory.root / ".factory/bin/claude"
+    fake.parent.mkdir(parents=True)
+    fake.write_text("#!/bin/sh\nexec sleep 20\n")
+    fake.chmod(0o755)
+    code = (f"import sys; from dbt_factory import __main__, agent, util; {limit}; "
+            f"sys.argv = ['factory', 'run', 'DATA-102', '--agent', '{agent}']; __main__.main()")
+    p = subprocess.run([sys.executable, "-c", code], cwd=factory.root, capture_output=True, text=True,
+                       env={**os.environ, "PATH": f"{fake.parent}{os.pathsep}{os.environ['PATH']}"})
+    assert f"Stopped: {message}" in p.stderr, p.stderr
+    run = json.loads((factory.root / ".factory/runs/DATA-102/run.json").read_text())
+    assert run["status"] == "error" and message in run["note"]
+    assert "**error**" in factory.cli("review", "DATA-102")

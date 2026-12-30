@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import agent
 from .engines import engine
-from .util import clean_env, dbt, manifest, project
+from .util import clean_env, dbt, dbt_results, manifest, project
 
 
 class NeedsHuman(Exception):
@@ -56,6 +56,71 @@ def lint(ctx):
     return p.returncode == 0, "SQL style is clean" if p.returncode == 0 else (p.stdout + p.stderr)[-3000:]
 
 
+BAD = ("fail", "error", "runtime error", "partial success", "skipped")
+
+
+def check_name(unique_id, node):
+    """A name that stays the same when a test's arguments change, unlike the one dbt gives it."""
+    kind, _, *rest = unique_id.split(".")
+    if kind == "unit_test":
+        return " ".join(["unit_test", *rest])
+    if meta := node.get("test_metadata"):
+        source = re.search(r"source\('([^']+)', *'([^']+)'\)", str(meta["kwargs"].get("model")))
+        owner = (node.get("attached_node") or "").split(".")[-1] or (source and ".".join(source.groups()))
+        if owner:
+            return " ".join(filter(None, [meta["name"], owner, node.get("column_name")]))
+    return rest[0]
+
+
+def run_all(folder, out):
+    """Build every model even if tests fail, then run every test. Returns results by check name, and dbt's log.
+
+    `dbt build` skips whatever comes after a failing test, which would leave nothing to compare.
+    """
+    found, logs = {}, ""
+    for command, *options in (("build", "--exclude-resource-type", "test", "--exclude-resource-type", "unit_test"), ("test",)):
+        (out / "target/run_results.json").unlink(missing_ok=True)
+        _, log = dbt(command, folder, out, *options)
+        results = dbt_results(out)
+        if results is None:
+            return None, log
+        logs, nodes = logs + log, manifest(out)["nodes"]
+        for r in results:
+            name = check_name(r["unique_id"], nodes.get(r["unique_id"], {}))
+            c = found.setdefault(name, {"count": 0, "bad": [], "rows": 0, "warned": False})
+            c["count"] += 1
+            c["warned"] |= r["status"] == "warn"
+            if r["status"] in BAD:
+                c["bad"] = sorted([*c["bad"], r["status"]])
+                c["rows"] += r.get("failures") or 0
+    return found, logs
+
+
+def incident_build(ctx):
+    """The ticket's check must pass. Others may only fail if they already did, and not by more."""
+    after, log = run_all(ctx.work, ctx.new)
+    if after is None:
+        return False, log[-4000:]
+    name, problems, still = ctx.ticket["fixes"], [], []
+    if after.get(name, {"count": 0})["count"] < ctx.before[name]["count"]:
+        problems.append(f"{name}: this check was removed. Fix the cause and keep the check.")
+    for check, now in after.items():
+        was = ctx.before.get(check, {"bad": [], "rows": 0})
+        if check == name and now["warned"]:
+            problems.append(f"{check}: only warns now. Fix the cause and keep the check as strict as it was.")
+        if not now["bad"]:
+            continue
+        if check == name:
+            problems.append(f"{check}: still fails on the new data")
+        elif now["bad"] == was["bad"] and now["rows"] <= was["rows"]:
+            still.append(check)
+        else:
+            problems.append(f"{check}: fails, and did not fail like this before the change")
+    if problems:
+        return False, "\n".join(problems) + "\n\n" + log[-4000:]
+    return True, f"{name} now passes" + (f". Still failing, as before: {', '.join(still)}" if still else "")
+
+
 def build(ctx):
     db = engine()
     if db.guards:
@@ -65,14 +130,23 @@ def build(ctx):
         if problems := db.unsafe(ctx.new, manifest(ctx.new), manifest(ctx.base)):
             return False, "Nothing was built, because this is not allowed:\n" + "\n".join(problems)
     raw = db.raw_state(ctx.new)
-    ok, log = dbt("build", ctx.work, ctx.new)
+    if ctx.before:
+        ok, detail = incident_build(ctx)
+    else:
+        ok, log = dbt("build", ctx.work, ctx.new)
+        detail = re.findall(r"Done\. .*", log)[-1] if ok else log[-4000:]
     if not ok:
-        return False, log[-4000:]
+        return False, detail
+    if ctx.usual_base:
+        ok, log = dbt("build", ctx.work, ctx.new / "usual")
+        if not ok:
+            return False, f"It fails on the usual raw data:\n{log[-4000:]}"
+        detail += ". The usual raw data still builds"
     # The ticket checks trust the raw tables, so make sure the build left them alone.
     after = db.raw_state(ctx.new)
     if changed := [t for t in raw if raw[t] != after.get(t)]:
         return False, f"The build modified raw.{changed[0]}"
-    return True, re.findall(r"Done\. .*", log)[-1]
+    return True, detail
 
 
 def models(out):
@@ -146,7 +220,19 @@ def failed_checks(ticket, db):
 
 def acceptance(ctx):
     failed = failed_checks(ctx.ticket, ctx.new)
+    if not ctx.ticket["done_when"]:
+        return True, "The ticket has no checks besides the dbt check it fixes"
     return not failed, "\n".join(failed) or f"All {len(ctx.ticket['done_when'])} ticket checks pass"
+
+
+def table(out, node):
+    """A model's columns and rows, or None if it has no table, for example because it failed to build."""
+    try:
+        return query(out, f'select * from "{node["schema"]}"."{node["alias"]}"')
+    except engine().Error as e:
+        if engine().absent(e):
+            return None
+        raise
 
 
 def data_diff(base_out, new_out):
@@ -156,9 +242,10 @@ def data_diff(base_out, new_out):
         if name not in new:
             diff.append({"model": name, "removed": True})
             continue
-        ocols, orows = query(base_out, f'select * from "{node["schema"]}"."{node["alias"]}"')
-        n = new[name]
-        ncols, nrows = query(new_out, f'select * from "{n["schema"]}"."{n["alias"]}"')
+        before, after = table(base_out, node), table(new_out, new[name])
+        if before is None and after is None:
+            continue
+        (ocols, orows), (ncols, nrows) = before or ([], []), after or ([], [])
         common = [c for c in ocols if c in ncols]
         def pick(cols, rows):
             idx = [cols.index(c) for c in common]
@@ -168,7 +255,9 @@ def data_diff(base_out, new_out):
              "rows_changed": max((a - b).total(), (b - a).total()),
              "columns_added": [c for c in ncols if c not in ocols],
              "columns_removed": [c for c in ocols if c not in ncols]}
-        if d["rows_changed"] or d["columns_added"] or d["columns_removed"]:
+        if before is None:
+            d["not_built_before"] = True
+        if before is None or d["rows_changed"] or d["columns_added"] or d["columns_removed"]:
             diff.append(d)
     return diff
 
@@ -176,10 +265,14 @@ def data_diff(base_out, new_out):
 def blast_radius(ctx):
     """Existing models may only change if the ticket says so."""
     ctx.diff = data_diff(ctx.base, ctx.new)
-    surprise = [d["model"] for d in ctx.diff if d["model"] not in ctx.ticket["may_change"]]
+    if ctx.usual_base:
+        ctx.diff = ([{**d, "data": "new raw data"} for d in ctx.diff]
+                    + [{**d, "data": "usual raw data"} for d in data_diff(ctx.usual_base, ctx.new / "usual")])
+    surprise = dict.fromkeys(d["model"] for d in ctx.diff
+                             if d["model"] not in ctx.ticket["may_change"] and not d.get("not_built_before"))
     if surprise:
         return False, f"These models changed but the ticket does not list them: {', '.join(surprise)}"
-    return True, f"{len(ctx.diff)} existing models changed, all expected" if ctx.diff else "No existing model changed"
+    return True, f"{len({d['model'] for d in ctx.diff})} existing models changed, all expected" if ctx.diff else "No existing model changed"
 
 
 def table_list(out):
@@ -237,10 +330,11 @@ def approval_reasons(ctx):
         if rule["column_or_model_removed"] and (d.get("removed") or d.get("columns_removed")):
             why.append(f"{d['model']} lost a column or was removed")
         if rule["existing_data_changes"] and not d.get("removed"):
-            why.append(f"{d['model']} already exists and its output changes")
+            why.append(f"{d['model']} could not be built before and now has data" if d.get("not_built_before")
+                       else f"{d['model']} already exists and its output changes")
     if rule["existing_test_removed_or_changed"]:
         after = tests(ctx.new)
         why += [f"Existing test removed or changed: {t}" for t, sig in tests(ctx.base).items() if after.get(t) != sig]
     if ctx.lines > rule["changed_lines_over"]:
         why.append(f"{ctx.lines} changed lines is over the limit of {rule['changed_lines_over']}")
-    return why
+    return list(dict.fromkeys(why))

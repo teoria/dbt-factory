@@ -36,7 +36,7 @@ class DuckDB:
         """Create a fresh warehouse file holding only the raw tables."""
         files = sorted(raw_dir.glob("*.csv"))
         if not files:
-            raise Stop(f"There are no CSV files in {raw_dir}. Set raw_data in factory/policy.yml.")
+            raise Stop(f"There are no CSV files in {raw_dir}. Check raw_data in factory/policy.yml, or in the ticket.")
         out.mkdir(parents=True, exist_ok=True)
         self.db(out).unlink(missing_ok=True)
         with duckdb.connect(str(self.db(out))) as con:
@@ -61,6 +61,10 @@ class DuckDB:
 
     def matches(self, col, pattern):
         return f"regexp_matches({col}, '{pattern}', 'i')"
+
+    def absent(self, error):
+        """Whether a query failed because the table is not there."""
+        return isinstance(error, duckdb.CatalogException)
 
     def raw_state(self, out):
         tables = sorted({t for s, t, *_ in self.columns(out) if s == "raw"})
@@ -268,6 +272,9 @@ class Athena:
 
     def matches(self, col, pattern):
         return f"regexp_like({col}, '(?i){pattern}')"
+
+    def absent(self, error):
+        return any(code in str(error) for code in ("TABLE_NOT_FOUND", "SCHEMA_NOT_FOUND"))
 
     def raw_state(self, out):
         """A checksum per raw table, worked out by Athena."""
