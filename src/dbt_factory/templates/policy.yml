@@ -1,6 +1,7 @@
 # The rules people set. The agents cannot edit this file: the scope check rejects it.
 # Paths are relative to the dbt project.
 max_rounds: 3
+dbt_timeout_seconds: 600      # stop a dbt command that takes longer than this
 session_budget_usd: 1.50      # spending cap for each plan, build or test session
 
 raw_data: raw_data            # folder of CSV files, loaded as raw.<file name>

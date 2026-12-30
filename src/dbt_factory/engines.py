@@ -115,15 +115,22 @@ class Athena:
         self.queries = self.scanned = 0
 
     def space(self, folder):
-        """The start of every schema name that belongs to a folder of the factory's state."""
-        parts = [p for p in folder.relative_to(project().state).parts if p != "runs"]
-        return re.sub(r"[^a-z0-9]+", "_", "_".join([self.c["schema_prefix"], *parts]).lower())
+        """The start of every schema name that belongs to a folder of the factory's state.
+
+        Parts are joined by two underscores, which a ticket id can never contain, so tickets cannot overlap.
+        """
+        parts = [re.sub(r"[^a-z0-9]+", "_", p.lower()) for p in folder.relative_to(project().state).parts]
+        return "__".join([self.c["schema_prefix"], *parts]).replace("__runs__", "__run_")
+
+    def owned(self, folder, name):
+        """Whether a schema was made for this build, or for any build of this ticket."""
+        space, whole_ticket = self.space(folder), folder.parent.name == "runs"
+        return name.startswith(space + "__") if whole_ticket else (name + "_").startswith(space + "_")
 
     def databases(self, folder):
-        """Glue databases under a folder. The trailing underscore keeps round_1 apart from round_10."""
-        space, found = self.space(folder), []
+        found = []
         for page in self.glue.get_paginator("get_databases").paginate():
-            found += [d["Name"] for d in page["DatabaseList"] if (d["Name"] + "_").startswith(space + "_")]
+            found += [d["Name"] for d in page["DatabaseList"] if self.owned(folder, d["Name"])]
         return [d for d in found if d != self.c["raw_schema"]]
 
     def tables(self, database):
@@ -147,8 +154,13 @@ class Athena:
             for d in self.databases(folder):
                 self.glue.delete_database(Name=d)
                 self.delete_files(f"{self.s3_dir}/data/{d}/")
+            self.delete_files(self.results(folder).rstrip("/") + ("__" if folder.parent.name == "runs" else "/"))
         except self.AwsError as e:
             raise Stop(f"Could not remove the tables of this run ({self.space(folder)}_*).\n{e}")
+
+    def results(self, folder):
+        """Where Athena leaves the result files of a build's queries."""
+        return f"{self.s3_dir}/results/{self.space(folder)}/"
 
     def delete_files(self, url):
         bucket, prefix = url.removeprefix("s3://").split("/", 1)
@@ -192,7 +204,7 @@ class Athena:
 
     def profile(self, out):
         p = {"type": "athena", "database": "awsdatacatalog", "schema": self.space(out), "region_name": self.c["region"],
-             "work_group": self.workgroup, "s3_staging_dir": f"{self.s3_dir}/results/", "s3_data_dir": f"{self.s3_dir}/data/",
+             "work_group": self.workgroup, "s3_staging_dir": self.results(out), "s3_data_dir": f"{self.s3_dir}/data/",
              "s3_data_naming": "schema_table_unique", "threads": self.c.get("threads", 4), "num_retries": 1}
         return p | ({"aws_profile_name": self.c["aws_profile"]} if self.c.get("aws_profile") else {})
 
@@ -243,7 +255,7 @@ class Athena:
 
     def query(self, out, sql, limit=None):
         with self.con.cursor() as cur:
-            cur.execute(self.translate(out, sql))
+            cur.execute(self.translate(out, sql), s3_staging_dir=self.results(out))
             self.queries += 1
             self.scanned += cur.data_scanned_in_bytes or 0
             rows = cur.fetchmany(limit) if limit else cur.fetchall()

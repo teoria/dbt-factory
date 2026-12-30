@@ -75,11 +75,15 @@ def dbt(command, folder: Path, out: Path):
     out.mkdir(parents=True, exist_ok=True)
     (out / "profiles.yml").write_text(
         yaml.safe_dump({project().profile: {"target": "factory", "outputs": {"factory": engine().profile(out)}}}))
-    p = subprocess.run(
-        [str(Path(sys.executable).parent / "dbt"), "--no-use-colors", command,
-         "--project-dir", str(folder), "--profiles-dir", str(out),
-         "--target-path", str(out / "target"), "--log-path", str(out / "logs")],
-        env=clean_env(), capture_output=True, text=True, timeout=600)
+    limit = policy().get("dbt_timeout_seconds", 600)
+    try:
+        p = subprocess.run(
+            [str(Path(sys.executable).parent / "dbt"), "--no-use-colors", command,
+             "--project-dir", str(folder), "--profiles-dir", str(out),
+             "--target-path", str(out / "target"), "--log-path", str(out / "logs")],
+            env=clean_env(), capture_output=True, text=True, timeout=limit)
+    except subprocess.TimeoutExpired:
+        raise Stop(f"dbt {command} took over {limit} seconds. Raise dbt_timeout_seconds in factory/policy.yml.")
     return p.returncode == 0, p.stdout + p.stderr
 
 
