@@ -9,7 +9,7 @@ import yaml
 
 from . import agent, gates
 from .agent import snapshot
-from .util import BOT, Stop, dbt, git, load_raw, manifest, policy, project, state_dir
+from .util import BOT, Stop, dbt, dbt_results, git, load_raw, manifest, policy, project, state_dir
 
 
 def say(text):
@@ -24,9 +24,13 @@ def load_ticket(ticket_id):
         raise Stop(f"No such ticket: {path}")
     t = yaml.safe_load(path.read_text())
     if t.get("status") != "ready":
-        raise Stop(f"{ticket_id} is a draft. A person must fill in done_when and set status: ready.")
-    if t.get("id") != ticket_id or not t.get("problem") or not t.get("done_when"):
+        raise Stop(f"{ticket_id} is a draft. A person must fill it in and set status: ready.")
+    if t.get("fixes") and not t.get("decision"):
+        raise Stop(f"{ticket_id} needs a decision: say what the right behaviour is for the new data. "
+                   "If the data itself is wrong, fix it at its source instead.")
+    if t.get("id") != ticket_id or not t.get("problem") or not (t.get("done_when") or t.get("fixes")):
         raise Stop(f"{ticket_id} needs a matching id, a problem, and at least one done_when check.")
+    t["done_when"] = t.get("done_when") or []
     t["may_change"] = t.get("may_change") or []
     return t
 
@@ -73,12 +77,25 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
         shutil.copytree(installed, work / project().packages, dirs_exist_ok=True)
     save_run(state)
 
-    base = out / "base"
-    load_raw(base / "warehouse.duckdb", project().root / rules["raw_data"])
-    ok, log = dbt("build", work, base)
-    if not ok:
-        raise Stop(f"The project does not build before any change, so nothing can be compared.\n{log[-1500:]}")
-    if not gates.failed_checks(ticket, base / "warehouse.duckdb"):
+    usual = project().root / rules["raw_data"]
+    raw = project().root / (ticket.get("raw_data") or rules["raw_data"])
+    base, usual_base, before = out / "base", None, None
+    load_raw(base / "warehouse.duckdb", raw)
+    if ticket.get("fixes"):
+        # The project is expected to fail on this data. The change must fix that and make nothing else worse.
+        before, log = gates.run_all(work, base)
+        if before is None:
+            raise Stop(f"dbt could not start before any change.\n{log[-1500:]}")
+        if not before.get(ticket["fixes"], {}).get("bad"):
+            return finish(state, "needs_human", f"The check this ticket fixes ({ticket['fixes']}) does not fail on {raw}, "
+                                                "so a change would prove nothing.")
+    else:
+        build_before(work, base)
+    if raw.resolve() != usual.resolve():
+        usual_base = out / "usual-base"
+        load_raw(usual_base / "warehouse.duckdb", usual)
+        build_before(work, usual_base)
+    if not before and not gates.failed_checks(ticket, base / "warehouse.duckdb"):
         return finish(state, "needs_human", "The ticket checks already pass without any change, so they prove nothing.")
 
     base_tree = snapshot(work)
@@ -86,6 +103,7 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
     say("  plan")
     plan = state["plan"] = team.ask("plan", agent.plan_prompt(ticket))
     state["cost_usd"] = round(team.cost, 4)
+    save_run(state)
     if plan["status"] == "needs_human":
         return finish(state, "needs_human", plan["reason"])
 
@@ -103,11 +121,14 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
         stat = git("diff", "--numstat", "--no-renames", "--no-relative", base_tree, after).splitlines()
         ctx = SimpleNamespace(
             ticket=ticket, policy=rules, work=work, base=base, new=out / f"round-{n}", diff=[], plan=plan,
+            before=before, usual_base=usual_base,
             team=team, probes=probes, patch=git("diff", base_tree, after),
             changed=[inside(line.split("\t")[2]) for line in stat],
             lines=sum(int(x) for line in stat for x in line.split("\t")[:2] if x.isdigit()))
         ctx.new_db = ctx.new / "warehouse.duckdb"
-        load_raw(ctx.new_db, project().root / rules["raw_data"])
+        load_raw(ctx.new_db, raw)
+        if usual_base:
+            load_raw(ctx.new / "usual/warehouse.duckdb", usual)
         feedback = None
         for name, gate in gates.GATES:
             try:
@@ -137,6 +158,12 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
     return ship(ticket_id) if auto_ship else state
 
 
+def build_before(work, out):
+    ok, log = dbt("build", work, out)
+    if not ok:
+        raise Stop(f"The project does not build before any change, so nothing can be compared.\n{log[-1500:]}")
+
+
 def inside(path):
     """A path in the repository as seen from the dbt project. Anything outside it matches no allowed path."""
     prefix = project().prefix
@@ -148,23 +175,27 @@ def inside(path):
 def run(ticket_id, *args, **kwargs):
     try:
         return _run(ticket_id, *args, **kwargs)
-    except Stop as e:
-        # Never leave a run marked "running" after it stopped.
+    except BaseException as e:
+        # Never leave a run marked "running" after it stopped, whatever stopped it. Ctrl-C counts too.
         f = run_dir(ticket_id) / "run.json"
         if f.exists() and (state := load_run(ticket_id))["status"] == "running":
-            finish(state, "error", str(e))
+            finish(state, "error", str(e) or type(e).__name__)
         raise
 
 
 def finish(state, status, note):
     state.update(status=status, note=note)
     save_run(state)
-    (run_dir(state["id"]) / "review.md").write_text(review(state))
+    write_review(state)
     say(f"  -> {status}: {note}")
     if status == "awaiting_approval":
         say(f"     read it: uv run factory review {state['id']}")
         say(f"     then: uv run factory approve {state['id']} --by YOU")
     return state
+
+
+def write_review(state):
+    (run_dir(state["id"]) / "review.md").write_text(review(state))
 
 
 def review(s):
@@ -188,9 +219,14 @@ def review(s):
     if s.get("diff"):
         md += ["## Data that changes", "", "| Model | Rows before | Rows after | Rows changed | Columns added | Columns removed |",
                "|---|---|---|---|---|---|"]
-        md += [f"| {d['model']} | " + (" | ".join(
-            str(", ".join(v) or "none") if isinstance(v, list) else str(v)
-            for v in list(d.values())[1:]) if not d.get("removed") else "removed | | | |") + " |" for d in s["diff"]] + [""]
+        for d in s["diff"]:
+            name = d["model"] + (f" ({d['data']})" if d.get("data") else "")
+            if d.get("removed"):
+                md += [f"| {name} | removed | | | | |"]
+                continue
+            md += [f"| {name} | {'could not be built' if d.get('not_built_before') else d['rows_before']} | {d['rows_after']} | "
+                   f"{d['rows_changed']} | {', '.join(d['columns_added']) or 'none'} | {', '.join(d['columns_removed']) or 'none'} |"]
+        md += [""]
     if s.get("commit"):
         md += ["## Code", "", "```diff", git("diff", s["base"], s["commit"]), "```", ""]
     return "\n".join(md)
@@ -208,8 +244,9 @@ def approve(ticket_id, by):
     s = load_run(ticket_id)
     if s["status"] != "awaiting_approval":
         raise Stop(f"{ticket_id} is {s['status']}, so there is nothing to approve.")
-    s.update(status="ready", approved_by=by, approved_commit=s["commit"])
+    s.update(status="ready", approved_by=by, approved_commit=s["commit"], note=f"Approved by {by}: {s['note']}")
     save_run(s)
+    write_review(s)
     say(f"{ticket_id} approved by {by}")
     return ship(ticket_id)
 
@@ -229,12 +266,18 @@ def ship(ticket_id):
     message = f"Ship {ticket_id}: {s['title']}" + (f"\n\nApproved-by: {s['approved_by']}" if s.get("approved_by") else "")
     git(*BOT, "merge", "--no-ff", "-m", message, s["commit"])
     git("worktree", "remove", "--force", str(state_dir() / "work" / ticket_id), check=False)
-    s["status"] = "shipped"
+    checked = s["note"]
+    s.update(status="shipped", note=f"Merged into {s['target']}. {checked}")
     save_run(s)
+    write_review(s)
     prod = state_dir() / "prod"
     load_raw(prod / "warehouse.duckdb", project().root / policy()["raw_data"])
     ok, log = dbt("build", project().root, prod)
-    say(f"  -> shipped to {s['target']}; production build {'passed' if ok else 'FAILED'}")
+    built = f"production build {'passed' if ok else 'FAILED'}"
+    s["note"] = f"Merged into {s['target']}, {built}. {checked}"
+    save_run(s)
+    write_review(s)
+    say(f"  -> shipped to {s['target']}; {built}")
     if not ok:
         raise Stop(log[-2000:])
     return s
@@ -243,25 +286,21 @@ def ship(ticket_id):
 def watch(raw=None):
     """Run today's data through the shipped models. Each failing test becomes a draft ticket."""
     out = state_dir() / "watch"
-    load_raw(out / "warehouse.duckdb", project().root / (raw or policy()["raw_data"]))
+    folder = (project().root / (raw or policy()["raw_data"])).resolve()
+    load_raw(out / "warehouse.duckdb", folder)
     (out / "target/run_results.json").unlink(missing_ok=True)
     ok, log = dbt("build", project().root, out)
     if ok:
         say("All tests pass on the new data.")
         return []
-    results = out / "target/run_results.json"
-    if not results.exists():
+    results = dbt_results(out)
+    if results is None:
         raise Stop(f"dbt could not start.\n{log[-1500:]}")
     created, nodes = [], manifest(out)["nodes"]
-    for r in json.loads(results.read_text())["results"]:
+    for r in results:
         if r["status"] not in ("fail", "error"):
             continue
-        node = nodes.get(r["unique_id"], {})
-        if node.get("test_metadata") and node.get("attached_node"):
-            name = " ".join(filter(None, [node["test_metadata"]["name"], node["attached_node"].split(".")[-1],
-                                          node.get("column_name")]))
-        else:
-            name = r["unique_id"].split(".")[2]
+        name = gates.check_name(r["unique_id"], nodes.get(r["unique_id"], {}))
         ticket_id = "INC-" + re.sub(r"[^A-Z0-9]+", "-", name.upper()).strip("-")
         path = project().root / "factory/tickets" / f"{ticket_id}.yml"
         if path.exists():
@@ -270,10 +309,15 @@ def watch(raw=None):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(yaml.safe_dump({
             "id": ticket_id, "title": f"{name} fails on new data", "type": "incident", "status": "draft",
-            "problem": f"dbt reported: {r['message']}\nDecide whether the data or the model is wrong.",
-            "may_change": [], "done_when": []}, sort_keys=False, allow_unicode=True))
+            "problem": f"The dbt check `{name}` fails on new raw data. dbt reported: {r['message']}",
+            "fixes": name,
+            "raw_data": str(folder.relative_to(project().root) if folder.is_relative_to(project().root) else folder),
+            "decision": "", "may_change": [], "done_when": []}, sort_keys=False, allow_unicode=True))
         created.append(ticket_id)
         say(f"New draft ticket: {path.relative_to(project().root)}")
+    if created:
+        say("If the data is wrong, fix it at its source and delete the ticket. If the models are wrong, write the\n"
+            "right behaviour under decision, list the models whose data may change, and set status: ready.")
     return created
 
 

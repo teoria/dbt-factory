@@ -5,6 +5,7 @@ import subprocess
 
 from .util import Stop, git, project, settings
 
+CLAUDE_TIMEOUT = 1200  # seconds
 TEXT, LIST = {"type": "string"}, {"type": "array", "items": {"type": "string"}}
 READ, EDIT = "Read,Glob,Grep", "Read,Glob,Grep,Edit,Write"
 
@@ -31,7 +32,11 @@ STEPS = {
 
 
 def ticket_text(ticket):
-    return (f"\n# Ticket {ticket['id']}: {ticket['title']}\n\n{ticket['problem']}\n\nDone when:\n"
+    decision = proof = ""
+    if ticket.get("fixes"):
+        decision = f"\n\nWhat a person decided: {ticket['decision']}"
+        proof = f"- The existing dbt check `{ticket['fixes']}` passes on the new raw data, without being removed\n"
+    return (f"\n# Ticket {ticket['id']}: {ticket['title']}\n\n{ticket['problem']}{decision}\n\nDone when:\n" + proof
             + "".join(f"- {c['text']}\n" for c in ticket["done_when"])
             + f"\nExisting models whose data may change: {', '.join(ticket['may_change']) or 'none'}\n")
 
@@ -133,9 +138,11 @@ def claude(step, prompt, work, budget):
     if os.environ.get("FACTORY_MODEL"):
         cmd += ["--model", os.environ["FACTORY_MODEL"]]
     try:
-        p = subprocess.run(cmd, cwd=work, input=prompt, capture_output=True, text=True, timeout=1200)
+        p = subprocess.run(cmd, cwd=work, input=prompt, capture_output=True, text=True, timeout=CLAUDE_TIMEOUT)
     except FileNotFoundError:
         raise Stop("Claude Code is not installed. Install it, or use --agent replay.")
+    except subprocess.TimeoutExpired:
+        raise Stop(f"The {step} session took longer than {CLAUDE_TIMEOUT} seconds and was stopped.")
     try:
         out = json.loads(p.stdout)
         return out["structured_output"], round(out.get("total_cost_usd", 0), 4)

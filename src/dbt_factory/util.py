@@ -15,6 +15,9 @@ SOURCES = {"model-paths": "models", "seed-paths": "seeds", "test-paths": "tests"
            "snapshot-paths": "snapshots", "analysis-paths": "analyses"}
 
 
+DBT_TIMEOUT = 600  # seconds
+
+
 class Stop(Exception):
     """An expected reason to stop, shown to the person without a traceback."""
 
@@ -74,7 +77,7 @@ def load_raw(db: Path, raw_dir: Path):
     """Create a fresh warehouse file holding only the raw tables."""
     files = sorted(raw_dir.glob("*.csv"))
     if not files:
-        raise Stop(f"There are no CSV files in {raw_dir}. Set raw_data in factory/policy.yml.")
+        raise Stop(f"There are no CSV files in {raw_dir}. Check raw_data in factory/policy.yml, or in the ticket.")
     db.parent.mkdir(parents=True, exist_ok=True)
     db.unlink(missing_ok=True)
     with duckdb.connect(str(db)) as con:
@@ -83,23 +86,32 @@ def load_raw(db: Path, raw_dir: Path):
             con.execute(f'create table raw."{f.stem}" as from read_csv(?)', [str(f)])
 
 
-def dbt(command, folder: Path, out: Path):
+def dbt(command, folder: Path, out: Path, *options):
     """Run dbt against out/warehouse.duckdb. DuckDB itself may not touch files or the network."""
     out.mkdir(parents=True, exist_ok=True)
     profile = {"type": "duckdb", "path": str(out / "warehouse.duckdb"), "schema": "main", "threads": 1,
                "config_options": {"enable_external_access": False}}
     (out / "profiles.yml").write_text(
         yaml.safe_dump({project().profile: {"target": "factory", "outputs": {"factory": profile}}}))
-    p = subprocess.run(
-        [str(Path(sys.executable).parent / "dbt"), "--no-use-colors", command,
-         "--project-dir", str(folder), "--profiles-dir", str(out),
-         "--target-path", str(out / "target"), "--log-path", str(out / "logs")],
-        env=clean_env(), capture_output=True, text=True, timeout=600)
+    try:
+        p = subprocess.run(
+            [str(Path(sys.executable).parent / "dbt"), "--no-use-colors", command,
+             "--project-dir", str(folder), "--profiles-dir", str(out),
+             "--target-path", str(out / "target"), "--log-path", str(out / "logs"), *options],
+            env=clean_env(), capture_output=True, text=True, timeout=DBT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise Stop(f"dbt {command} took longer than {DBT_TIMEOUT} seconds and was stopped.")
     return p.returncode == 0, p.stdout + p.stderr
 
 
 def manifest(out: Path):
     return json.loads((out / "target/manifest.json").read_text())
+
+
+def dbt_results(out: Path):
+    """What each node did in the last dbt command, or None if dbt could not start."""
+    f = out / "target/run_results.json"
+    return json.loads(f.read_text())["results"] if f.exists() else None
 
 
 def query(db: Path, sql, limit=None):
