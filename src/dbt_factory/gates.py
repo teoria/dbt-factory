@@ -5,14 +5,17 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-import duckdb
-
 from . import agent
-from .util import clean_env, dbt, dbt_results, manifest, project, query
+from .engines import engine
+from .util import clean_env, dbt, dbt_results, manifest, project
 
 
 class NeedsHuman(Exception):
     """The factory cannot judge this by itself."""
+
+
+def query(out, sql, limit=None):
+    return engine().query(out, sql, limit)
 
 
 def matches(path, pattern):
@@ -118,10 +121,15 @@ def incident_build(ctx):
     return True, f"{name} now passes" + (f". Still failing, as before: {', '.join(still)}" if still else "")
 
 
-RAW_TABLES = "select table_name from information_schema.tables where table_schema = 'raw'"
-
-
 def build(ctx):
+    db = engine()
+    if db.guards:
+        ok, log = dbt("compile", ctx.work, ctx.new)
+        if not ok:
+            return False, log[-4000:]
+        if problems := db.unsafe(ctx.new, manifest(ctx.new), manifest(ctx.base)):
+            return False, "Nothing was built, because this is not allowed:\n" + "\n".join(problems)
+    raw = db.raw_state(ctx.new)
     if ctx.before:
         ok, detail = incident_build(ctx)
     else:
@@ -135,15 +143,14 @@ def build(ctx):
             return False, f"It fails on the usual raw data:\n{log[-4000:]}"
         detail += ". The usual raw data still builds"
     # The ticket checks trust the raw tables, so make sure the build left them alone.
-    for table in [r[0] for r in query(ctx.base / "warehouse.duckdb", RAW_TABLES)[1]]:
-        q = f'from raw."{table}" order by all'
-        if query(ctx.new_db, q) != query(ctx.base / "warehouse.duckdb", q):
-            return False, f"The build modified raw.{table}"
+    after = db.raw_state(ctx.new)
+    if changed := [t for t in raw if raw[t] != after.get(t)]:
+        return False, f"The build modified raw.{changed[0]}"
     return True, detail
 
 
 def models(out):
-    return {n["name"]: n for n in manifest(out)["nodes"].values()
+    return {n["name"]: n | {"schema": engine().logical(out, n["schema"])} for n in manifest(out)["nodes"].values()
             if n["resource_type"] == "model" and n["package_name"] == project().name}
 
 
@@ -185,15 +192,15 @@ def personal_data(ctx):
     # Allowed only if both the file and the built table are in staging, so config cannot dodge the scan.
     exempt = {(n["schema"], n["alias"]) for n in models(ctx.new).values()
               if n["schema"] == rule["allowed_schema"] and n["original_file_path"].startswith(rule["allowed_folder"])}
-    _, cols = query(ctx.new_db, "select table_schema, table_name, column_name, data_type from information_schema.columns")
-    for schema, table, col, dtype in cols:
+    for schema, table, col, dtype in engine().columns(ctx.new):
         if schema == "raw" or (schema, table) in exempt:
             continue
         if re.search(rule["column_names"], col, re.I):
             problems.append(f"{schema}.{table}.{col}: the column name looks like personal data")
-        elif dtype == "VARCHAR":
+        elif dtype.lower().startswith(("varchar", "string", "char")):
             pattern = rule["value_pattern"].replace("'", "''")
-            if query(ctx.new_db, f"""select 1 from "{schema}"."{table}" where regexp_matches("{col}", '{pattern}', 'i')""", 1)[1]:
+            match = engine().matches(f'"{col}"', pattern)
+            if query(ctx.new, f'select 1 from "{schema}"."{table}" where {match} limit 1')[1]:
                 problems.append(f"{schema}.{table}.{col}: the values look like personal data")
     return not problems, "\n".join(problems) or "None found outside staging"
 
@@ -203,7 +210,7 @@ def failed_checks(ticket, db):
     for c in ticket["done_when"]:
         try:
             cols, rows = query(db, c["sql"], 5)
-        except duckdb.Error as e:
+        except engine().Error as e:
             failed.append(f"{c['text']}: {str(e).splitlines()[0]}")
             continue
         if rows:
@@ -212,18 +219,20 @@ def failed_checks(ticket, db):
 
 
 def acceptance(ctx):
-    failed = failed_checks(ctx.ticket, ctx.new_db)
+    failed = failed_checks(ctx.ticket, ctx.new)
     if not ctx.ticket["done_when"]:
         return True, "The ticket has no checks besides the dbt check it fixes"
     return not failed, "\n".join(failed) or f"All {len(ctx.ticket['done_when'])} ticket checks pass"
 
 
-def table(db, node):
+def table(out, node):
     """A model's columns and rows, or None if it has no table, for example because it failed to build."""
     try:
-        return query(db, f'from "{node["schema"]}"."{node["alias"]}"')
-    except duckdb.CatalogException:
-        return None
+        return query(out, f'select * from "{node["schema"]}"."{node["alias"]}"')
+    except engine().Error as e:
+        if engine().absent(e):
+            return None
+        raise
 
 
 def data_diff(base_out, new_out):
@@ -233,7 +242,7 @@ def data_diff(base_out, new_out):
         if name not in new:
             diff.append({"model": name, "removed": True})
             continue
-        before, after = table(base_out / "warehouse.duckdb", node), table(new_out / "warehouse.duckdb", new[name])
+        before, after = table(base_out, node), table(new_out, new[name])
         if before is None and after is None:
             continue
         (ocols, orows), (ncols, nrows) = before or ([], []), after or ([], [])
@@ -266,6 +275,14 @@ def blast_radius(ctx):
     return True, f"{len({d['model'] for d in ctx.diff})} existing models changed, all expected" if ctx.diff else "No existing model changed"
 
 
+def table_list(out):
+    """Every table with its columns, for an agent that has to write queries."""
+    found = {}
+    for schema, table, col, dtype in engine().columns(out):
+        found.setdefault(f"{schema}.{table}", []).append(f"{col} {dtype}")
+    return "\n".join(f"{t} ({', '.join(cols)})" for t, cols in sorted(found.items()))
+
+
 def run_probes(probes, db):
     """Run the tester's queries. Its word counts for nothing: only rows that come back are a problem."""
     errors = []
@@ -273,7 +290,7 @@ def run_probes(probes, db):
         try:
             cols, rows = query(db, p["sql"], 5)
             p["wrong"] = f"{cols} = {rows[:3]}" if rows else ""
-        except duckdb.Error as e:
+        except engine().Error as e:
             errors.append(f"- {p['claim']}: {str(e).splitlines()[0]}")
     return "\n".join(errors)
 
@@ -286,17 +303,14 @@ def broken(probes):
 def independent_test(ctx):
     """A fresh session tries to break the change. Problems from earlier rounds are re-run first, for free."""
     if ctx.probes:
-        if errors := run_probes(ctx.probes, ctx.new_db):
+        if errors := run_probes(ctx.probes, ctx.new):
             return False, f"Queries from the last round no longer run:\n{errors}"
         if problems := broken(ctx.probes):
             return False, problems
-    _, cols = query(ctx.new_db, """
-        select table_schema || '.' || table_name || ' (' || string_agg(column_name || ' ' || data_type, ', ') || ')'
-        from information_schema.columns group by table_schema, table_name order by 1""")
-    tables, errors = "\n".join(c[0] for c in cols), ""
+    tables, errors = table_list(ctx.new), ""
     for _ in range(2):
         found = ctx.team.ask("test", agent.test_prompt(ctx.ticket, ctx.plan, ctx.patch, tables, errors))["probes"]
-        if not (errors := run_probes(found, ctx.new_db)):
+        if not (errors := run_probes(found, ctx.new)):
             break
     else:
         raise NeedsHuman(f"The tester could not write queries that run, so the change is unproved.\n{errors}")

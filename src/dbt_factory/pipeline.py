@@ -9,7 +9,8 @@ import yaml
 
 from . import agent, gates
 from .agent import snapshot
-from .util import BOT, Stop, dbt, dbt_results, git, load_raw, manifest, policy, project, state_dir
+from .engines import engine
+from .util import BOT, Stop, dbt, dbt_results, git, manifest, policy, project, state_dir
 
 
 def say(text):
@@ -58,6 +59,9 @@ def check_committed():
 
 def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
     ticket, rules, out = load_ticket(ticket_id), policy(), run_dir(ticket_id)
+    if ticket.get("raw_data") and engine().name != "DuckDB" and Path(ticket["raw_data"]) != Path(rules["raw_data"]):
+        raise Stop(f"{ticket_id} has its own raw_data folder. That only works with DuckDB: on Athena a run reads the raw schema.")
+    engine()  # stops here on a bad setting, before the run is saved as running
     check_committed()
     tree, branch = state_dir() / "work" / ticket_id, f"factory/{ticket_id}"
     git("worktree", "remove", "--force", str(tree), check=False)
@@ -80,7 +84,7 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
     usual = project().root / rules["raw_data"]
     raw = project().root / (ticket.get("raw_data") or rules["raw_data"])
     base, usual_base, before = out / "base", None, None
-    load_raw(base / "warehouse.duckdb", raw)
+    engine().prepare(base, raw)
     if ticket.get("fixes"):
         # The project is expected to fail on this data. The change must fix that and make nothing else worse.
         before, log = gates.run_all(work, base)
@@ -93,9 +97,9 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
         build_before(work, base)
     if raw.resolve() != usual.resolve():
         usual_base = out / "usual-base"
-        load_raw(usual_base / "warehouse.duckdb", usual)
+        engine().prepare(usual_base, usual)
         build_before(work, usual_base)
-    if not before and not gates.failed_checks(ticket, base / "warehouse.duckdb"):
+    if not before and not gates.failed_checks(ticket, base):
         return finish(state, "needs_human", "The ticket checks already pass without any change, so they prove nothing.")
 
     base_tree = snapshot(work)
@@ -125,10 +129,9 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
             team=team, probes=probes, patch=git("diff", base_tree, after),
             changed=[inside(line.split("\t")[2]) for line in stat],
             lines=sum(int(x) for line in stat for x in line.split("\t")[:2] if x.isdigit()))
-        ctx.new_db = ctx.new / "warehouse.duckdb"
-        load_raw(ctx.new_db, raw)
+        engine().prepare(ctx.new, raw)
         if usual_base:
-            load_raw(ctx.new / "usual/warehouse.duckdb", usual)
+            engine().prepare(ctx.new / "usual", usual)
         feedback = None
         for name, gate in gates.GATES:
             try:
@@ -181,10 +184,14 @@ def run(ticket_id, *args, **kwargs):
         if f.exists() and (state := load_run(ticket_id))["status"] == "running":
             finish(state, "error", str(e) or type(e).__name__)
         raise
+    finally:
+        # The review page is already written, so the tables built for it are no longer needed.
+        if run_dir(ticket_id).exists():
+            engine().clean(run_dir(ticket_id))
 
 
 def finish(state, status, note):
-    state.update(status=status, note=note)
+    state.update(status=status, note=note, usage=engine().usage())
     save_run(state)
     write_review(state)
     say(f"  -> {status}: {note}")
@@ -271,7 +278,7 @@ def ship(ticket_id):
     save_run(s)
     write_review(s)
     prod = state_dir() / "prod"
-    load_raw(prod / "warehouse.duckdb", project().root / policy()["raw_data"])
+    engine().prepare(prod, project().root / policy()["raw_data"])
     ok, log = dbt("build", project().root, prod)
     built = f"production build {'passed' if ok else 'FAILED'}"
     s["note"] = f"Merged into {s['target']}, {built}. {checked}"
@@ -286,8 +293,10 @@ def ship(ticket_id):
 def watch(raw=None):
     """Run today's data through the shipped models. Each failing test becomes a draft ticket."""
     out = state_dir() / "watch"
+    if raw and engine().name != "DuckDB":
+        raise Stop("--raw only works with DuckDB. On Athena, watch reads the raw schema.")
     folder = (project().root / (raw or policy()["raw_data"])).resolve()
-    load_raw(out / "warehouse.duckdb", folder)
+    engine().prepare(out, folder)
     (out / "target/run_results.json").unlink(missing_ok=True)
     ok, log = dbt("build", project().root, out)
     if ok:
@@ -319,6 +328,13 @@ def watch(raw=None):
         say("If the data is wrong, fix it at its source and delete the ticket. If the models are wrong, write the\n"
             "right behaviour under decision, list the models whose data may change, and set status: ready.")
     return created
+
+
+def load_raw():
+    if engine().name == "DuckDB":
+        raise Stop("DuckDB loads the CSV files by itself on every run.")
+    for line in engine().load_raw(project().root / policy()["raw_data"], state_dir() / "load"):
+        say(f"  {line}")
 
 
 def status():

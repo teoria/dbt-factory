@@ -2,12 +2,12 @@
 import re
 import shutil
 
-import duckdb
 import yaml
 
 from . import agent
-from .gates import models
-from .util import Stop, dbt, git, load_raw, policy, project, query, state_dir
+from .engines import engine
+from .gates import models, query, table_list
+from .util import Stop, dbt, git, policy, project, state_dir
 
 KEY = r"[A-Z]+-\d+"
 
@@ -58,29 +58,27 @@ def convert(text, ticket_id=None, agent_name="claude", record=False):
         work = tree / project().prefix
         if (installed := project().root / project().packages).exists():
             shutil.copytree(installed, work / project().packages, dirs_exist_ok=True)
-        db = out / "warehouse.duckdb"
-        load_raw(db, project().root / rules["raw_data"])
+        engine().prepare(out, project().root / rules["raw_data"])
         ok, log = dbt("build", work, out)
         if not ok:
             raise Stop(f"The project does not build, so the checks cannot be tried.\n{log[-1500:]}")
-        _, cols = query(db, """
-            select table_schema || '.' || table_name || ' (' || string_agg(column_name || ' ' || data_type, ', ') || ')'
-            from information_schema.columns group by table_schema, table_name order by 1""")
         team = agent.Team(ticket_id, work, agent_name, record, rules["session_budget_usd"])
         print("  writing the draft", flush=True)
-        draft = team.ask("jira", agent.jira_prompt(text, "\n".join(c[0] for c in cols)))
+        draft = team.ask("jira", agent.jira_prompt(text, table_list(out)))
+        known = models(out)
+        # Tried here, because the tables are gone once the draft is written.
+        tried = [f"{c['text']}: {try_check(tidy(c['sql']), out)}" for c in draft["done_when"]]
     finally:
         remove(tree)
+        engine().clean(out)
 
     questions = list(draft["questions"])
-    known = models(out)
     for name in draft["may_change"]:
         if name not in known:
             questions.append(f"The draft listed {name} under may_change, but there is no such model. Which one is it?")
     ticket = {"id": ticket_id, "title": " ".join(draft["title"].split()), "type": draft["type"], "status": "draft",
               "problem": tidy(draft["problem"]), "may_change": [n for n in draft["may_change"] if n in known],
               "done_when": [{"text": " ".join(c["text"].split()), "sql": tidy(c["sql"])} for c in draft["done_when"]]}
-    tried = [f"{c['text']}: {try_check(c['sql'], db)}" for c in ticket["done_when"]]
 
     notes = ["Drafted from Jira text. Read it all, above all the SQL, then set status to ready.", ""]
     if questions:
@@ -106,9 +104,9 @@ def remove(tree):
     git("worktree", "prune")
 
 
-def try_check(sql, db):
+def try_check(sql, out):
     try:
-        _, rows = query(db, sql, 1)
-    except duckdb.Error as e:
+        _, rows = query(out, sql, 1)
+    except engine().Error as e:
         return f"cannot run yet, which is normal if this ticket adds what is missing. {str(e).splitlines()[0]}"
     return "fails today, as it should" if rows else "ALREADY PASSES, so it proves nothing unless it guards against a side effect"

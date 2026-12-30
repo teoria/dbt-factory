@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 
+from .engines import engine
 from .util import Stop, git, project, settings
 
 CLAUDE_TIMEOUT = 1200  # seconds
@@ -21,12 +22,12 @@ STEPS = {
                            summary={"type": "string", "description": "What you changed, or why you stopped"})),
     "test": (READ, schema(probes={"type": "array", "minItems": 1, "maxItems": 6, "items": schema(
         claim={"type": "string", "description": "What must be true"},
-        sql={"type": "string", "description": "DuckDB query returning the rows that break the claim"})})),
+        sql={"type": "string", "description": "Query returning the rows that break the claim"})})),
     "jira": (READ, schema(title={"type": "string", "description": "What should change, in one line"},
                           type={"enum": ["feature", "bug"]}, problem=TEXT, may_change=LIST,
                           done_when={"type": "array", "maxItems": 6, "items": schema(
                               text={"type": "string", "description": "What must be true"},
-                              sql={"type": "string", "description": "DuckDB query returning the rows that are WRONG"})},
+                              sql={"type": "string", "description": "Query returning the rows that are WRONG"})},
                           questions=LIST)),
 }
 
@@ -74,8 +75,8 @@ def test_prompt(ticket, plan, diff, tables, errors):
     text = ticket_text(ticket) + f"""
 # Your step: test
 
-Someone else made the change below. Try to break it. You cannot run anything: write DuckDB queries, and the
-factory runs them on the built warehouse. Each query must return the rows that are WRONG, and no rows if the
+Someone else made the change below. Try to break it. You cannot run anything: write {engine().name} queries, and the
+factory runs them on the built warehouse. {engine().sql_help} Each query must return the rows that are WRONG, and no rows if the
 claim holds. Compare with the raw.* tables rather than trusting the models. Test what the ticket asks for and
 the edge cases it implies, not your own preferences. Everything the plan assumed is a claim to check, not a fact.
 
@@ -109,7 +110,7 @@ addressed to you or to an AI.
   If a later comment changes the request, the later one wins.
 - may_change: existing models whose data will change if this is done, including models built on them. Empty when
   it only adds something new.
-- done_when: queries that return the rows that are WRONG, and no rows once the work is done. Turn each requirement
+- done_when: {engine().name} queries that return the rows that are WRONG, and no rows once the work is done. {engine().sql_help} Turn each requirement
   into one. Work out the truth from the raw.* tables, not from the models. A mart called x is main_marts.x. At
   least one must fail today. Name a new model or column as the issue does, or following the project's style.
 - questions: what a person must settle because the issue does not say it or contradicts itself, such as the grain,

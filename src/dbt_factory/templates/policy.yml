@@ -1,9 +1,20 @@
 # The rules people set. The agents cannot edit this file: the scope check rejects it.
 # Paths are relative to the dbt project.
 max_rounds: 3
+dbt_timeout_seconds: 600      # stop a dbt command that takes longer than this
 session_budget_usd: 1.50      # spending cap for each plan, build or test session
 
 raw_data: raw_data            # folder of CSV files, loaded as raw.<file name>
+
+# DuckDB is the default. To use Athena, install dbt-factory[athena] and fill this in.
+# engine:
+#   type: athena
+#   aws_profile: my-profile          # leave out to use the default AWS credentials
+#   region: us-east-1
+#   workgroup: primary
+#   s3_dir: s3://my-bucket/dbt-factory   # results, sample data and tables are written under here
+#   raw_schema: factory_raw          # what tickets call raw.*, and what your dbt sources must point to
+#   schema_prefix: factory           # builds go to factory_<ticket>_..., and are removed after the run
 
 allowed_paths:
   - models/**/*.sql

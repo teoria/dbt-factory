@@ -341,6 +341,13 @@ def test_new_failure_in_the_data_becomes_a_draft_ticket(factory):
     assert "All tests pass" in factory.cli("watch")
 
 
+def test_slow_dbt_stops_with_an_explanation(factory):
+    policy = factory.root / "factory/policy.yml"
+    policy.write_text(policy.read_text() + "\ndbt_timeout_seconds: 0.1\n")
+    out, run = factory.run("DATA-101")
+    assert run["status"] == "error" and "dbt_timeout_seconds" in out, out
+
+
 PIX = "INC-ACCEPTED-VALUES-STG-PAYMENTS-PAYMENT-METHOD"
 STAGING = "models/staging/_staging.yml"
 

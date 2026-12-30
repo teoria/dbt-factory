@@ -26,6 +26,12 @@ dependencies = [
     "pyyaml>=6.0",
 ]
 
+[project.optional-dependencies]
+athena = [
+    "dbt-athena>=1.10",
+    "sqlglot>=30",
+]
+
 [project.urls]
 Repository = "https://github.com/teoria/dbt-factory"
 Issues = "https://github.com/teoria/dbt-factory/issues"
