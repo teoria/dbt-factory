@@ -178,7 +178,7 @@ class Athena:
                 cols = [(c, types.get(str(t), "string")) for c, t in zip(rel.columns, rel.types)]
                 picked = ", ".join(f'"{c}"' + ("::varchar" if t == "string" else "") + f' as "{c}"' for c, t in cols)
                 rel.project(picked).write_parquet(str(parquet))
-                rows = rel.count("*").fetchone()[0]
+                rows = rel.count("*").fetchall()[0][0]
             url = f"{self.s3_dir}/raw/{f.stem}/"
             bucket, prefix = url.removeprefix("s3://").split("/", 1)
             self.s3.upload_file(str(parquet), bucket, f"{prefix}data.parquet")

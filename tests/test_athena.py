@@ -71,3 +71,15 @@ def test_only_its_own_databases_are_removed(athena):
     athena.glue = type("G", (), {"get_paginator": lambda s, n: pager})()
     assert athena.databases(OUT) == ["poc_data_101_round_1"]
     assert athena.databases(STATE / "runs/DATA-101") == names[1:4]
+
+
+def test_sample_data_is_typed_and_never_replaced(athena, tmp_path):
+    ddl, uploads = [], []
+    athena.run_ddl = ddl.append
+    athena.tables = lambda schema: [{"Name": "payments"}]
+    athena.s3 = type("S", (), {"upload_file": lambda s, f, bucket, key: uploads.append((Path(f).stat().st_size > 0, bucket, key))})()
+    lines = list(athena.load_raw(Path(__file__).parent / "project/raw_data", tmp_path))
+    assert lines == ["created  poc.customers (10 rows)", "created  poc.orders (40 rows)",
+                     "kept     poc.payments (already there)"]
+    assert uploads[0] == (True, "b", "x/raw/customers/data.parquet")
+    assert "`id` bigint, `customer_id` bigint, `ordered_at` date, `status` string" in ddl[2]
