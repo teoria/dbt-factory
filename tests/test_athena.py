@@ -92,3 +92,52 @@ def test_sample_data_is_typed_and_never_replaced(athena, tmp_path):
                      "kept     poc.payments (already there)"]
     assert uploads[0] == (True, "b", "x/raw/customers/data.parquet")
     assert "`id` bigint, `customer_id` bigint, `ordered_at` date, `status` string" in ddl[2]
+
+
+def test_drafts_have_their_own_databases(athena):
+    out = STATE / "drafts/DATA-1"
+    mine, others = ["poc__drafts__data_1", "poc__drafts__data_1_marts"], ["poc__drafts__data_10_marts", "poc__run_data_1__base_marts", "poc__prod_marts"]
+    pager = type("Pg", (), {"paginate": lambda s: [{"DatabaseList": [{"Name": n} for n in mine + others]}]})()
+    athena.glue = type("G", (), {"get_paginator": lambda s, n: pager})()
+    assert athena.databases(out) == mine
+    assert athena.logical(out, "poc__drafts__data_1_marts") == "main_marts"
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_drafting_uses_the_engine_and_cleans_up(tmp_path, monkeypatch, fails):
+    """The engine is a stand-in with another name, so this needs no AWS account."""
+    from dbt_factory import agent, jira, util
+    from test_factory import JIRA_DRAFT, Factory
+    root, cleaned, prompts = Factory(tmp_path).root, [], []
+
+    class Other(engines.DuckDB):
+        name, sql_help = "Other SQL", "Use its rules. "
+
+        def clean(self, folder):
+            cleaned.append(folder.relative_to(root.resolve() / ".factory").as_posix())
+            self.db(folder).unlink()
+
+    def ask(team, step, prompt):
+        prompts.append(prompt)
+        if fails:
+            raise util.Stop("no answer")
+        return JIRA_DRAFT
+
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(engines, "DuckDB", Other)
+    monkeypatch.setattr(agent.Team, "ask", ask)
+    for f in (engines.engine, util.project):
+        f.cache_clear()
+    try:
+        if fails:
+            with pytest.raises(util.Stop):
+                jira.convert("DATA-105")
+        else:
+            jira.convert("DATA-105")
+            assert "Amounts are right: fails today" in (root / "factory/tickets/DATA-105.yml").read_text()
+    finally:
+        for f in (engines.engine, util.project):
+            f.cache_clear()
+    assert cleaned == ["drafts/DATA-105"]
+    assert "Other SQL queries" in prompts[0] and "Use its rules." in prompts[0] and "DuckDB queries" not in prompts[0]
+    assert "raw.orders (id " in prompts[0]

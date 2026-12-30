@@ -95,6 +95,16 @@ uv run factory approve DATA-102 --by YOUR_NAME
 
 An approved change is merged into your current local branch. **Nothing is pushed.** That stays up to you.
 
+### Start from a Jira issue
+
+Copy the issue's text, with its key on the first line, into a file. Or paste it when the command asks.
+
+```bash
+uv run factory from-jira issue.txt
+```
+
+An agent reads your project and drafts `factory/tickets/DATA-104.yml`, including the SQL checks. The top of the file lists what Jira leaves open, and what each check does on today's data. **It is always a draft.** Answer the questions, read the SQL, then set `status: ready`. If the key is not on the first line, add `--id DATA-104`. The text you paste is sent to Claude. This does not connect to Jira.
+
 ## Commands
 
 Put `uv run` before each one.
@@ -102,6 +112,7 @@ Put `uv run` before each one.
 | Command | What it does |
 |---|---|
 | `factory init` | Adds the factory's files to a dbt project |
+| `factory from-jira FILE` | Turns the text of a Jira issue into a draft ticket |
 | `factory run TICKET` | Works on a ticket, and ships it if it is low risk |
 | `factory run TICKET --no-ship` | The same, but never ships by itself |
 | `factory review TICKET` | Shows what an approver needs to know |
@@ -158,7 +169,7 @@ Experimental. Run `uv add 'dbt-factory[athena]'`, then:
 2. Point your dbt sources at the `raw_schema` you chose, and set `dialect = athena` in `.sqlfluff`.
 3. Run `uv run factory load-raw` to copy the sample CSV files, or use a schema that already has tables.
 
-Tickets still say `raw.orders` and `main_marts.fct_orders`, in Athena SQL. Each build gets its own schemas, named after `schema_prefix`, and they are removed when the run ends. Shipping builds `<schema_prefix>__prod_*`.
+Tickets still say `raw.orders` and `main_marts.fct_orders`, in Athena SQL. Each build gets its own schemas, named after `schema_prefix`, and they are removed when the run ends. `from-jira` builds the project once to try the checks, and removes its schemas too. Shipping builds `<schema_prefix>__prod_*`.
 
 Athena has no sandbox like DuckDB's. The factory reads the compiled SQL and refuses tables outside the build before it runs anything, but dbt still uses your AWS credentials. Use a profile that can only reach the factory's schemas and folder, and a workgroup with a limit on data scanned.
 

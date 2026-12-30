@@ -2,9 +2,21 @@
 import argparse
 import os
 import sys
+from pathlib import Path
 
-from . import pipeline
+from . import jira, pipeline
 from .util import Stop
+
+
+def jira_text(file):
+    if file:
+        try:
+            return Path(file).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            raise Stop(f"Cannot read {file} as text: {e}")
+    if sys.stdin.isatty():
+        print("Paste the Jira text, then press Enter and Ctrl-D.", file=sys.stderr, flush=True)
+    return sys.stdin.read()
 
 
 def main():
@@ -18,6 +30,11 @@ def main():
         return c
 
     command("init", "add the factory's files to this dbt project", ticket=False)
+    c = command("from-jira", "turn the text of a Jira issue into a draft ticket", ticket=False)
+    c.add_argument("file", nargs="?", metavar="FILE", help="a text file; leave it out to paste or pipe the text")
+    c.add_argument("--id", metavar="TICKET", help="the issue key, if it is not on the first line")
+    c.add_argument("--agent", choices=["claude", "replay"], default="claude")
+    c.add_argument("--record", action="store_true", help="save the session so it can be replayed")
     c = command("run", "work on a ticket with Claude")
     c.add_argument("--agent", choices=["claude", "replay"], default="claude")
     c.add_argument("--record", action="store_true", help="save the sessions so they can be replayed")
@@ -38,6 +55,8 @@ def main():
         match o.cmd:
             case "init":
                 pipeline.init()
+            case "from-jira":
+                jira.convert(jira_text(o.file), o.id, o.agent, o.record)
             case "run":
                 pipeline.run(o.ticket, o.agent, o.record, not o.no_ship)
             case "replay":

@@ -182,6 +182,14 @@ def blast_radius(ctx):
     return True, f"{len(ctx.diff)} existing models changed, all expected" if ctx.diff else "No existing model changed"
 
 
+def table_list(out):
+    """Every table with its columns, for an agent that has to write queries."""
+    found = {}
+    for schema, table, col, dtype in engine().columns(out):
+        found.setdefault(f"{schema}.{table}", []).append(f"{col} {dtype}")
+    return "\n".join(f"{t} ({', '.join(cols)})" for t, cols in sorted(found.items()))
+
+
 def run_probes(probes, db):
     """Run the tester's queries. Its word counts for nothing: only rows that come back are a problem."""
     errors = []
@@ -206,10 +214,7 @@ def independent_test(ctx):
             return False, f"Queries from the last round no longer run:\n{errors}"
         if problems := broken(ctx.probes):
             return False, problems
-    found = {}
-    for schema, table, col, dtype in engine().columns(ctx.new):
-        found.setdefault(f"{schema}.{table}", []).append(f"{col} {dtype}")
-    tables, errors = "\n".join(f"{t} ({', '.join(cols)})" for t, cols in sorted(found.items())), ""
+    tables, errors = table_list(ctx.new), ""
     for _ in range(2):
         found = ctx.team.ask("test", agent.test_prompt(ctx.ticket, ctx.plan, ctx.patch, tables, errors))["probes"]
         if not (errors := run_probes(found, ctx.new)):

@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 SAMPLE = Path(__file__).resolve().parent / "project"
 MARTS = "models/marts/"
@@ -125,6 +126,52 @@ def test_init_adds_what_is_missing_and_overwrites_nothing(factory):
     assert (factory.root / ".sqlfluff").read_text() == "# mine\n"
     assert "is a draft" in factory.cli("run", "EXAMPLE-1")
     assert "All tests pass" in factory.cli("watch")
+
+
+JIRA_DRAFT = {
+    "title": "Order amounts include failed payments", "type": "bug",
+    "problem": "Finance sees too much revenue: orders count failed payments.\t \n\nUnpaid orders must show 0.",
+    "may_change": ["fct_orders", "fct_made_up"],
+    "done_when": [
+        {"text": "Amounts are right", "sql": "select order_id  \nfrom main_marts.fct_orders\nwhere order_id = 1"},
+        {"text": "No order is lost", "sql": "select 1 where false"},
+        {"text": "New model", "sql": "select * from main_marts.fct_new"}],
+    "questions": ["Do gift cards\nstatus: ready count?"]}
+
+
+def from_jira(factory, text, *args, draft=JIRA_DRAFT, ticket="DATA-105"):
+    rec = factory.root / "factory/recordings" / ticket
+    rec.mkdir(parents=True, exist_ok=True)
+    (rec / "jira-1.json").write_text(json.dumps(draft))
+    (factory.root / "issue.txt").write_text(text)
+    out = factory.cli("from-jira", "issue.txt", "--agent", "replay", *args)
+    f = factory.root / f"factory/tickets/{ticket}.yml"
+    return out, f.read_text() if f.exists() else ""
+
+
+def test_jira_text_becomes_a_draft_ticket(factory):
+    out, text = from_jira(factory, "Projects / Data / DATA-105\nWrong amounts\nblocks DATA-99\n")
+    assert "New draft ticket" in out, out
+    ticket = yaml.safe_load(text)
+    assert (ticket["id"], ticket["type"], ticket["status"]) == ("DATA-105", "bug", "draft")
+    assert ticket["may_change"] == ["fct_orders"] and "fct_made_up" in text.split("\nid:")[0]
+    assert "# - Do gift cards status: ready count?" in text
+    assert "problem: |-\n" in text and "sql: |-\n" in text
+    assert "Amounts are right: fails today" in text
+    assert "No order is lost: ALREADY PASSES" in text
+    assert "New model: cannot run yet" in text
+    assert "is a draft" in factory.cli("run", "DATA-105")
+    assert "already exists" in from_jira(factory, "DATA-105 again")[0]
+    assert len(factory.git("worktree", "list").splitlines()) == 1
+
+
+def test_jira_issue_key_is_never_guessed(factory):
+    out, text = from_jira(factory, "Wrong amounts\nblocks DATA-105\n")
+    assert "--id" in out and not text
+    vague = {**JIRA_DRAFT, "done_when": [], "may_change": []}
+    out, text = from_jira(factory, "Wrong amounts\n", "--id", "DATA-105", draft=vague)
+    assert yaml.safe_load(text)["done_when"] == [] and "Add at least one" in text, out
+    assert "no Jira text" in from_jira(factory, " \n")[0]
 
 
 def test_explains_where_it_can_run(tmp_path):

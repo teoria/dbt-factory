@@ -145,7 +145,7 @@ class Athena:
             raise Stop(f"AWS refused the connection. Is the session for this profile still valid?\n{e}")
         if not raw:
             raise Stop(f"There are no tables in {self.c['raw_schema']}. Run `uv run factory load-raw` to copy the CSV files there.")
-        if "runs" in out.relative_to(project().state).parts:
+        if {"runs", "drafts"} & set(out.relative_to(project().state).parts):
             self.clean(out)
 
     def clean(self, folder):
