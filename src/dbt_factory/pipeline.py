@@ -9,7 +9,8 @@ import yaml
 
 from . import agent, gates
 from .agent import snapshot
-from .util import BOT, Stop, dbt, git, load_raw, manifest, policy, project, state_dir
+from .engines import engine
+from .util import BOT, Stop, dbt, git, manifest, policy, project, state_dir
 
 
 def say(text):
@@ -74,11 +75,11 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
     save_run(state)
 
     base = out / "base"
-    load_raw(base / "warehouse.duckdb", project().root / rules["raw_data"])
+    engine().prepare(base, project().root / rules["raw_data"])
     ok, log = dbt("build", work, base)
     if not ok:
         raise Stop(f"The project does not build before any change, so nothing can be compared.\n{log[-1500:]}")
-    if not gates.failed_checks(ticket, base / "warehouse.duckdb"):
+    if not gates.failed_checks(ticket, base):
         return finish(state, "needs_human", "The ticket checks already pass without any change, so they prove nothing.")
 
     base_tree = snapshot(work)
@@ -106,8 +107,7 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
             team=team, probes=probes, patch=git("diff", base_tree, after),
             changed=[inside(line.split("\t")[2]) for line in stat],
             lines=sum(int(x) for line in stat for x in line.split("\t")[:2] if x.isdigit()))
-        ctx.new_db = ctx.new / "warehouse.duckdb"
-        load_raw(ctx.new_db, project().root / rules["raw_data"])
+        engine().prepare(ctx.new, project().root / rules["raw_data"])
         feedback = None
         for name, gate in gates.GATES:
             try:
@@ -154,10 +154,14 @@ def run(ticket_id, *args, **kwargs):
         if f.exists() and (state := load_run(ticket_id))["status"] == "running":
             finish(state, "error", str(e))
         raise
+    finally:
+        # The review page is already written, so the tables built for it are no longer needed.
+        if run_dir(ticket_id).exists():
+            engine().clean(run_dir(ticket_id))
 
 
 def finish(state, status, note):
-    state.update(status=status, note=note)
+    state.update(status=status, note=note, usage=engine().usage())
     save_run(state)
     (run_dir(state["id"]) / "review.md").write_text(review(state))
     say(f"  -> {status}: {note}")
@@ -232,7 +236,7 @@ def ship(ticket_id):
     s["status"] = "shipped"
     save_run(s)
     prod = state_dir() / "prod"
-    load_raw(prod / "warehouse.duckdb", project().root / policy()["raw_data"])
+    engine().prepare(prod, project().root / policy()["raw_data"])
     ok, log = dbt("build", project().root, prod)
     say(f"  -> shipped to {s['target']}; production build {'passed' if ok else 'FAILED'}")
     if not ok:
@@ -243,7 +247,9 @@ def ship(ticket_id):
 def watch(raw=None):
     """Run today's data through the shipped models. Each failing test becomes a draft ticket."""
     out = state_dir() / "watch"
-    load_raw(out / "warehouse.duckdb", project().root / (raw or policy()["raw_data"]))
+    if raw and engine().name != "DuckDB":
+        raise Stop("--raw only works with DuckDB. On Athena, watch reads the raw schema.")
+    engine().prepare(out, project().root / (raw or policy()["raw_data"]))
     (out / "target/run_results.json").unlink(missing_ok=True)
     ok, log = dbt("build", project().root, out)
     if ok:
@@ -275,6 +281,13 @@ def watch(raw=None):
         created.append(ticket_id)
         say(f"New draft ticket: {path.relative_to(project().root)}")
     return created
+
+
+def load_raw():
+    if engine().name == "DuckDB":
+        raise Stop("DuckDB loads the CSV files by itself on every run.")
+    for line in engine().load_raw(project().root / policy()["raw_data"], state_dir() / "load"):
+        say(f"  {line}")
 
 
 def status():

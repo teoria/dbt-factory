@@ -1,0 +1,73 @@
+"""The parts of the Athena engine that need no AWS account: which tables a query may reach, and under which name."""
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("pyathena")
+import sqlglot
+
+from dbt_factory import engines
+
+STATE = Path("/project/.factory")
+OUT = STATE / "runs/DATA-101/round-1"
+
+
+@pytest.fixture
+def athena(monkeypatch):
+    monkeypatch.setattr(engines, "project", lambda: type("P", (), {"state": STATE}))
+    a = object.__new__(engines.Athena)
+    a.c, a.sqlglot, a.s3_dir = {"raw_schema": "poc", "schema_prefix": "poc"}, sqlglot, "s3://b/x"
+    return a
+
+
+def test_names_are_mapped_to_this_build(athena):
+    sql = athena.translate(OUT, "with t as (select id, min(d)::date as lo from raw.orders group by id) "
+                                "select * from t join main_marts.fct as f on t.id = f.id "
+                                "where (t.id, t.lo) is distinct from (f.id, f.lo)")
+    assert '"poc".orders' in sql and '"poc_data_101_round_1_marts".fct' in sql
+    assert "CAST(MIN(d) AS DATE)" in sql and "::" not in sql
+
+
+def test_names_survive_the_round_trip(athena):
+    for schema in ("raw", "main", "main_marts"):
+        assert athena.logical(OUT, athena.physical(OUT, schema)) == schema
+    assert athena.logical(OUT, "poc_data_101_round_10_marts") == "poc_data_101_round_10_marts"
+
+
+@pytest.mark.parametrize("sql", [
+    "select * from finance.salaries",
+    "select * from orders",
+    "select * from raw.a where id in (select id from finance.salaries)",
+    'select * from "rds"."raw"."a"',
+    "select * from information_schema.tables",
+    "select * from table(rds.system.query(query => 'select 1'))",
+    "select 1; select 2",
+    "drop table raw.a",
+    "insert into raw.a select 1",
+    "delete from raw.a",
+    "create table raw.b as select 1 as a",
+    "unload (select 1) to 's3://b/x' with (format = 'PARQUET')",
+    "using external function f(x int) returns int lambda 'x' select f(1)",
+])
+def test_queries_cannot_leave_the_build(athena, sql):
+    with pytest.raises((engines.Refused, sqlglot.errors.SqlglotError)):
+        athena.translate(OUT, sql)
+
+
+@pytest.mark.parametrize("sql, config, bad", [
+    ('select 1 as a from "awsdatacatalog"."poc_data_101_round_1_staging"."x"', {}, False),
+    ('select 1 as a from "awsdatacatalog"."poc"."orders"', {}, False),
+    ('select 1 as a from "awsdatacatalog"."filterbuy"."orders"', {}, True),
+    ("select 1 as a", {"external_location": "s3://elsewhere/"}, True),
+])
+def test_models_are_checked_before_they_run(athena, sql, config, bad):
+    node = {"resource_type": "model", "name": "m", "compiled_code": sql, "config": config}
+    assert bool(athena.unsafe(OUT, {"nodes": {"m": node}}, {"nodes": {}})) is bad
+
+
+def test_only_its_own_databases_are_removed(athena):
+    names = ["poc", "poc_data_101_base_marts", "poc_data_101_round_1", "poc_data_101_round_10_marts", "poc_data_1", "sales"]
+    pager = type("Pg", (), {"paginate": lambda s: [{"DatabaseList": [{"Name": n} for n in names]}]})()
+    athena.glue = type("G", (), {"get_paginator": lambda s, n: pager})()
+    assert athena.databases(OUT) == ["poc_data_101_round_1"]
+    assert athena.databases(STATE / "runs/DATA-101") == names[1:4]

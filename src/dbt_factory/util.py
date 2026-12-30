@@ -7,7 +7,6 @@ from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 
-import duckdb
 import yaml
 
 BOT = ["-c", "user.name=dbt-factory", "-c", "user.email=dbt-factory@localhost"]
@@ -70,26 +69,12 @@ def clean_env():
     return {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
 
 
-def load_raw(db: Path, raw_dir: Path):
-    """Create a fresh warehouse file holding only the raw tables."""
-    files = sorted(raw_dir.glob("*.csv"))
-    if not files:
-        raise Stop(f"There are no CSV files in {raw_dir}. Set raw_data in factory/policy.yml.")
-    db.parent.mkdir(parents=True, exist_ok=True)
-    db.unlink(missing_ok=True)
-    with duckdb.connect(str(db)) as con:
-        con.execute("create schema raw")
-        for f in files:
-            con.execute(f'create table raw."{f.stem}" as from read_csv(?)', [str(f)])
-
-
 def dbt(command, folder: Path, out: Path):
-    """Run dbt against out/warehouse.duckdb. DuckDB itself may not touch files or the network."""
+    """Run dbt on the tables that belong to this folder."""
+    from .engines import engine
     out.mkdir(parents=True, exist_ok=True)
-    profile = {"type": "duckdb", "path": str(out / "warehouse.duckdb"), "schema": "main", "threads": 1,
-               "config_options": {"enable_external_access": False}}
     (out / "profiles.yml").write_text(
-        yaml.safe_dump({project().profile: {"target": "factory", "outputs": {"factory": profile}}}))
+        yaml.safe_dump({project().profile: {"target": "factory", "outputs": {"factory": engine().profile(out)}}}))
     p = subprocess.run(
         [str(Path(sys.executable).parent / "dbt"), "--no-use-colors", command,
          "--project-dir", str(folder), "--profiles-dir", str(out),
@@ -100,10 +85,3 @@ def dbt(command, folder: Path, out: Path):
 
 def manifest(out: Path):
     return json.loads((out / "target/manifest.json").read_text())
-
-
-def query(db: Path, sql, limit=None):
-    with duckdb.connect(str(db), read_only=True, config={"enable_external_access": False}) as con:
-        cur = con.execute(sql)
-        rows = cur.fetchmany(limit) if limit else cur.fetchall()
-        return [d[0] for d in cur.description], rows

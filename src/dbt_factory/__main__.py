@@ -30,6 +30,7 @@ def main():
     command("ship", "ship a change that is ready")
     c = command("watch", "test new raw data and open draft tickets for failures", ticket=False)
     c.add_argument("--raw", metavar="FOLDER", help="a folder of CSV files, if not the one in policy.yml")
+    command("load-raw", "copy the raw CSV files to the warehouse, once (Athena only)", ticket=False)
     command("status", "list every run", ticket=False)
 
     o = p.parse_args()
@@ -49,6 +50,8 @@ def main():
                 pipeline.ship(o.ticket)
             case "watch":
                 pipeline.watch(o.raw)
+            case "load-raw":
+                pipeline.load_raw()
             case "status":
                 pipeline.status()
     except Stop as e:

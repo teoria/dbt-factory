@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 
+from .engines import engine
 from .util import Stop, git, project, settings
 
 TEXT, LIST = {"type": "string"}, {"type": "array", "items": {"type": "string"}}
@@ -20,7 +21,7 @@ STEPS = {
                            summary={"type": "string", "description": "What you changed, or why you stopped"})),
     "test": (READ, schema(probes={"type": "array", "minItems": 1, "maxItems": 6, "items": schema(
         claim={"type": "string", "description": "What must be true"},
-        sql={"type": "string", "description": "DuckDB query returning the rows that break the claim"})})),
+        sql={"type": "string", "description": "Query returning the rows that break the claim"})})),
 }
 
 
@@ -63,8 +64,8 @@ def test_prompt(ticket, plan, diff, tables, errors):
     text = ticket_text(ticket) + f"""
 # Your step: test
 
-Someone else made the change below. Try to break it. You cannot run anything: write DuckDB queries, and the
-factory runs them on the built warehouse. Each query must return the rows that are WRONG, and no rows if the
+Someone else made the change below. Try to break it. You cannot run anything: write {engine().name} queries, and the
+factory runs them on the built warehouse. {engine().sql_help} Each query must return the rows that are WRONG, and no rows if the
 claim holds. Compare with the raw.* tables rather than trusting the models. Test what the ticket asks for and
 the edge cases it implies, not your own preferences. Everything the plan assumed is a claim to check, not a fact.
 
