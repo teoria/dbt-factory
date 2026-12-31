@@ -4,6 +4,7 @@ Each build has its own folder (`out`) and, through the engine, its own set of ta
 """
 import hashlib
 import re
+import threading
 from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
@@ -76,6 +77,24 @@ class DuckDB:
             cur = con.execute(sql)
             rows = cur.fetchmany(limit) if limit else cur.fetchall()
             return [d[0] for d in cur.description], rows
+
+    def look(self, out, sql, rows, seconds):
+        """A person's query, stopped after some time."""
+        with duckdb.connect(str(self.db(out)), read_only=True, config={"enable_external_access": False}) as con:
+            clock = threading.Timer(seconds, con.interrupt)
+            clock.start()
+            try:
+                cur = con.execute(sql)
+                return [d[0] for d in cur.description], cur.fetchmany(rows)
+            except duckdb.InterruptException:
+                raise duckdb.Error(f"The query took longer than {seconds} seconds and was stopped.")
+            finally:
+                clock.cancel()
+
+    def estimate(self, out, sql):
+        """DuckDB reads a local file, so only whether the SQL is right matters."""
+        self.query(out, f"explain {sql}")
+        return {}
 
     def columns(self, out):
         return self.query(out, """select table_schema, table_name, column_name, data_type
@@ -225,6 +244,18 @@ class Warehouse:
         for c in tree.find_all(exp.Column):
             if c.db:
                 c.set("db", exp.to_identifier(self.physical(out, c.db.lower()), quoted=True))
+        return tree.sql(dialect=self.dialect)
+
+    def bounded(self, out, sql, rows):
+        """A person's query with its tables found, and never more than so many rows."""
+        exp = self.sqlglot.exp
+        tree = self.sqlglot.parse_one(self.translate(out, sql), read=self.dialect)
+        limit = tree.args.get("limit")
+        size = limit and (limit.expression if isinstance(limit, exp.Limit) else None)
+        if not limit or isinstance(size, exp.Literal) and size.name.isdigit() and int(size.name) > rows:
+            tree = tree.limit(rows)
+        elif not (isinstance(size, exp.Literal) and size.name.isdigit()):
+            tree = exp.select("*").from_(tree.subquery("q")).limit(rows)
         return tree.sql(dialect=self.dialect)
 
     def misplaced(self, out, new):
@@ -385,8 +416,11 @@ class Athena(Warehouse):
         return p | ({"aws_profile_name": self.c["aws_profile"]} if self.c.get("aws_profile") else {})
 
     def query(self, out, sql, limit=None):
+        return self.execute(out, self.translate(out, sql), limit)
+
+    def execute(self, out, sql, limit=None):
         with self.con.cursor() as cur:
-            cur.execute(self.translate(out, sql), s3_staging_dir=self.results(out))
+            cur.execute(sql, s3_staging_dir=self.results(out))
             self.queries += 1
             self.scanned += cur.data_scanned_in_bytes or 0
             rows = cur.fetchmany(limit) if limit else cur.fetchall()
@@ -414,6 +448,15 @@ class Athena(Warehouse):
                 cols.setdefault((schema, table), []).append(f'"{col}"')
         return {f"{s}.{t}": self.query(out, f'select count(*) as n, checksum(row({", ".join(c)})) as h from {s}."{t}"')[1]
                 for (s, t), c in cols.items()}
+
+    def look(self, out, sql, rows, seconds):
+        """Athena has no time limit per query. The workgroup's limit on scanned data is the guard."""
+        return self.execute(out, self.bounded(out, sql, rows), rows)
+
+    def estimate(self, out, sql):
+        """Athena checks the SQL for free, but does not say how much it would scan."""
+        self.execute(out, f"explain {self.translate(out, sql)}")
+        return {"tables": sorted({f"{t.db}.{t.name}" for t in self.reads(sql)[1]})}
 
     def usage(self):
         return {"queries": self.queries, "scanned_mb": round(self.scanned / 1e6, 3)}

@@ -1,4 +1,5 @@
 """Postgres: one group of schemas per build, in one database."""
+import json
 import os
 import re
 import secrets
@@ -10,6 +11,7 @@ from .engines import NO_TEXT, Refused, Warehouse, quoted
 from .util import DBT_TIMEOUT, Stop, policy, project
 
 PASSWORD = "FACTORY_DB_PASSWORD"
+QUERY_PASSWORD = "FACTORY_DB_QUERY_PASSWORD"
 SECRET = "DBT_ENV_SECRET_FACTORY_DB"  # dbt hides variables with this start in its logs, and models cannot read them
 
 
@@ -44,17 +46,19 @@ class Postgres(Warehouse):
         self.Error = (psycopg2.Error, sqlglot.errors.SqlglotError, Refused)
         self.queries = 0
 
-    def options(self):
+    def options(self, seconds=None):
         """The server itself stops a slow query. Stopping dbt would leave it running."""
-        return f"-c statement_timeout={int(policy().get('dbt_timeout_seconds', DBT_TIMEOUT) * 1000)}"
+        return f"-c statement_timeout={int((seconds or policy().get('dbt_timeout_seconds', DBT_TIMEOUT)) * 1000)}"
 
     @contextmanager
-    def cursor(self, write=False, isolation=None):
+    def cursor(self, write=False, isolation=None, seconds=None):
         """A connection per use, because an agent's session can outlast one."""
-        c = self.c
-        con = self.driver.connect(host=c["host"], port=c.get("port", 5432), dbname=c["database"], user=c["user"],
-                                  password=os.environ.get(PASSWORD) or None, sslmode=c.get("sslmode", "prefer"),
-                                  connect_timeout=10, options=self.options(), application_name="dbt-factory")
+        c, user, password = self.c, self.c["user"], os.environ.get(PASSWORD)
+        if seconds and c.get("query_user"):  # a person's query may use a role of its own
+            user, password = c["query_user"], os.environ.get(QUERY_PASSWORD)
+        con = self.driver.connect(host=c["host"], port=c.get("port", 5432), dbname=c["database"], user=user,
+                                  password=password or None, sslmode=c.get("sslmode", "prefer"),
+                                  connect_timeout=10, options=self.options(seconds), application_name="dbt-factory")
         try:
             con.set_session(readonly=not write, isolation_level=isolation)
             with con, con.cursor() as cur:
@@ -62,8 +66,8 @@ class Postgres(Warehouse):
         finally:
             con.close()
 
-    def run(self, sql, args=None, limit=None, write=False):
-        with self.cursor(write) as cur:
+    def run(self, sql, args=None, limit=None, write=False, seconds=None):
+        with self.cursor(write, seconds=seconds) as cur:
             cur.execute(sql, args)
             self.queries += 1
             if not cur.description:
@@ -71,7 +75,7 @@ class Postgres(Warehouse):
             rows = cur.fetchmany(limit) if limit else cur.fetchall()
             # Lists and JSON as text, so that rows can be counted and compared.
             return ([d[0] for d in cur.description],
-                    [tuple(str(v) if isinstance(v, (list, dict)) else v for v in r) for r in rows])
+                    [tuple(json.dumps(v, default=str, ensure_ascii=False) if isinstance(v, (list, dict)) else v for v in r) for r in rows])
 
     def schemas(self, folder):
         names = [n for n, in self.run("select nspname from pg_catalog.pg_namespace order by 1")[1]]
@@ -282,6 +286,24 @@ class Postgres(Warehouse):
 
     def query(self, out, sql, limit=None):
         return self.run(self.translate(out, sql), limit=limit)
+
+    def look(self, out, sql, rows, seconds):
+        return self.run(self.bounded(out, sql, rows), limit=rows, seconds=seconds)
+
+    def estimate(self, out, sql):
+        """The size of the tables that the plan reads. An index can make the query read less."""
+        plan = self.run(f"explain (format json, verbose) {self.translate(out, sql)}", seconds=30)[1][0][0]
+        todo, names = [p["Plan"] for p in json.loads(plan)], set()
+        while todo:
+            p = todo.pop()
+            todo += p.get("Plans", [])
+            if "Relation Name" in p:
+                names.add((p["Schema"], p["Relation Name"]))
+        sizes = [self.run("""select greatest(c.reltuples, 0), pg_table_size(c.oid) from pg_catalog.pg_class as c
+                             join pg_catalog.pg_namespace as n on n.oid = c.relnamespace where n.nspname = %s and c.relname = %s""", n)[1][0]
+                 for n in names]
+        return {"tables": sorted(f"{self.logical(out, s)}.{t}" for s, t in names),
+                "rows": int(sum(r for r, _ in sizes)), "mb": round(sum(b for _, b in sizes) / 1e6, 1)}
 
     def catalog_columns(self, schemas):
         """Every column the role may read, also of materialized views, which information_schema leaves out."""

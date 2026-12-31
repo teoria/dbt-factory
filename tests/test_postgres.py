@@ -274,3 +274,30 @@ def test_a_built_table_that_cannot_be_found_stops_the_run(db):
     (out / "built.json").write_text('{"model.shop.x": "success"}')
     with pytest.raises(util.Stop, match="cannot find it"):
         gates.table(out, node)
+
+
+def test_questions(factory, db, server):
+    from dbt_factory import ask
+    assert "production build passed" in factory.cli("run", "DATA-102", "--agent", "replay") + factory.cli("approve", "DATA-102", "--by", "Dana")
+    assert {"raw.orders", "main_marts.fct_orders"} <= {t["table"] for t in ask.tables()}
+    found = ask.estimate("select * from raw.orders as o join main_marts.fct_orders as f on f.order_id = o.id")
+    assert found["tables"] == ["main_marts.fct_orders", "raw.orders"] and found["mb"] >= 0
+    got = ask.query("select id from raw.orders order by id desc", rows=3)
+    assert got["rows"] == [[40], [39], [38]] and got["truncated"]
+    assert not ask.query("select id from raw.orders order by id limit 2", rows=3)["truncated"]
+    assert len(ask.query("select id from raw.orders limit 5 + 5", rows=3)["rows"]) == 3
+    with pytest.raises(util.Stop, match="not part of this build"):
+        ask.query("select * from hr.pay")
+    with pytest.raises(util.Stop, match="statement timeout"):
+        ask.query("select count(*) from " + ", ".join(f"raw.orders as t{n}" for n in range(7)), seconds=1)
+
+
+def test_questions_can_use_a_role_of_their_own(db, server, monkeypatch):
+    from dbt_factory import ask
+    role = db.c["schema_prefix"] + "_reader"
+    server.sql(f"create role {role} login password 'other'; grant usage on schema raw to {role}; grant select on raw.orders to {role}")
+    db.c["query_user"] = role
+    monkeypatch.setenv("FACTORY_DB_QUERY_PASSWORD", "other")
+    assert ask.query("select current_user, count(*) from raw.orders")["rows"] == [[role, 40]]
+    with pytest.raises(util.Stop, match="permission denied"):
+        ask.query("select * from raw.customers")

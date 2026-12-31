@@ -26,6 +26,7 @@ raw_data: raw_data            # folder of CSV files, loaded as raw.<file name>
 #   sslmode: require                 # leave out for a server on your own machine
 #   sources: {raw: raw_shop, crm: raw_crm}   # name in tickets: schema in the warehouse. With one, `raw_schema: raw_shop` is enough
 #   schema_prefix: factory
+#   query_user: dbt_reader           # a role for `factory query`, with its password in FACTORY_DB_QUERY_PASSWORD. Leave out to use `user`
 #   sample:                          # build on a small, masked copy, and judge the change once on all data. Fill it with `factory sample`
 #     rows: 1000                     # rows of each main table. What belongs to them comes along
 #     main: [raw.customers]          # where to start. Leave out to let the factory choose

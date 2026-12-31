@@ -33,6 +33,8 @@ STEPS = {
                               answers={"type": "array", "maxItems": 4, "items": schema(
                                   answer={"type": "string", "description": "A possible answer, in a few words"},
                                   changes={"type": "string", "description": "What this answer changes, in one line"})})})),
+    # No tools at all: it gets the names of tables and columns, and nothing else.
+    "sql": ("", schema(sql={"type": "string", "description": "One SELECT, or empty if the tables cannot answer"}, note=TEXT)),
 }
 
 

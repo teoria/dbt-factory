@@ -8,9 +8,9 @@ Why the factory works the way it does with warehouses. Newest first.
 2. **A sample lives in the warehouse**, in a small schema of its own, not in a DuckDB file. Models then run in the SQL they ship in, and no data leaves the warehouse.
 3. **No SQL translator of our own.** Models stay in the warehouse's SQL. In a trial, 50 of 56 warehouse expressions ran on DuckDB after translation, and some gave wrong answers without an error. We wait for dbt's own local mode.
 4. **With a sample, the changed models and everything that depends on them are built on the full data before the pull request.** A sample alone can hide a problem.
-5. **Claude writes SQL for questions about the warehouse. A local model may be used on the sample.** Not built yet.
+5. **Claude writes SQL for questions about the warehouse. A local model may be used too**, with `--local`. Both get names and descriptions, never rows.
 6. **Personal data is masked inside the warehouse**, before a sample row is stored.
-7. **A question to the warehouse shows its SQL and cost, and waits for a click.** Not built yet.
+7. **A question to the warehouse shows its SQL and cost, and waits for a click.** `factory ask` never runs what it wrote; `factory query` is a separate step.
 
 ### What that meant for the code
 

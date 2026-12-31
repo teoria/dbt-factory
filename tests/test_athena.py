@@ -170,3 +170,15 @@ def test_a_ticket_cannot_bring_its_own_raw_data(tmp_path, monkeypatch):
     finally:
         for f in (engines.engine, util.project):
             f.cache_clear()
+
+
+@pytest.mark.parametrize("sql, end", [
+    ("select a from raw.t order by a", 'ORDER BY a LIMIT 11'), ("select a from raw.t limit 5", "LIMIT 5"),
+    ("select a from raw.t limit 500", "LIMIT 11"), ("select a from raw.t union all select a from raw.u", "LIMIT 11"),
+])
+def test_a_persons_query_never_returns_more_rows(athena, sql, end):
+    ran = []
+    athena.execute = lambda out, sql, limit=None: ran.append(sql)
+    athena.look(STATE / "prod", sql, 11, 30)
+    assert ran[0].endswith(end) and '"poc".t' in ran[0]
+    assert athena.estimate(STATE / "prod", sql)["tables"][0] == "raw.t" and ran[1].startswith("explain SELECT")
