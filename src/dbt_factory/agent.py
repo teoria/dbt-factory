@@ -61,7 +61,7 @@ def build_prompt(ticket, plan, feedback):
     text = settings("agent_rules.md") + ticket_text(ticket) + f"""
 # Your step: build
 
-Carry out this plan. If it is wrong, return needs_human and show why.
+Carry out this plan. If it is wrong, return needs_human and show why. The SQL is {engine().name}. {engine().build_help}
 
 Goal: {plan['goal']}
 Changes:

@@ -91,7 +91,7 @@ def check_committed():
 def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
     ticket, rules, out = load_ticket(ticket_id), policy(), run_dir(ticket_id)
     if ticket.get("raw_data") and engine().name != "DuckDB" and Path(ticket["raw_data"]) != Path(rules["raw_data"]):
-        raise Stop(f"{ticket_id} has its own raw_data folder. That only works with DuckDB: on Athena a run reads the raw schema.")
+        raise Stop(f"{ticket_id} has its own raw_data folder. That only works with DuckDB: elsewhere a run reads the raw schema.")
     engine()  # stops here on a bad setting, before the run is saved as running
     check_committed()
     tree, branch = state_dir() / "work" / ticket_id, f"factory/{ticket_id}"
@@ -126,6 +126,7 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
                                                 "so a change would prove nothing.")
     else:
         build_before(work, base)
+    gates.check_base(base)
     if raw.resolve() != usual.resolve():
         usual_base = out / "usual-base"
         engine().prepare(usual_base, usual)
@@ -331,7 +332,7 @@ def watch(raw=None):
     """Run today's data through the shipped models. Each failing test becomes a draft ticket."""
     out = state_dir() / "watch"
     if raw and engine().name != "DuckDB":
-        raise Stop("--raw only works with DuckDB. On Athena, watch reads the raw schema.")
+        raise Stop("--raw only works with DuckDB. Elsewhere, watch reads the raw schema.")
     folder = (project().root / (raw or policy()["raw_data"])).resolve()
     engine().prepare(out, folder)
     (out / "target/run_results.json").unlink(missing_ok=True)
@@ -372,6 +373,22 @@ def load_raw():
         raise Stop("DuckDB loads the CSV files by itself on every run.")
     for line in engine().load_raw(project().root / policy()["raw_data"], state_dir() / "load"):
         say(f"  {line}")
+
+
+def check():
+    """Sign in, look at the raw schemas, then build and remove the project once. Costs no Claude session."""
+    db, out = engine(), state_dir() / "drafts/check"
+    say(f"{db.name}: connecting")
+    db.prepare(out, project().root / policy()["raw_data"])
+    try:
+        tables = {(s, t) for s, t, *_ in db.columns(out) if s in db.sources}
+        for name, real in db.sources.items():
+            say(f"  {name}.*{f' is {real}' if real != name else ''}: {sum(s == name for s, _ in tables)} tables")
+        build_before(project().root, out)
+        gates.check_base(out)
+    finally:
+        db.clean(out)
+    say("The project builds, and its SQL can be checked. Ready to run tickets.")
 
 
 def status():
