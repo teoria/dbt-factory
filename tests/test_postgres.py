@@ -257,7 +257,7 @@ def test_sample_data_is_loaded_once(db, tmp_path):
 
 @pytest.mark.parametrize("dtype, skipped", [
     ("integer", True), ("numeric(12,2)", True), ("timestamp without time zone", True), ("double precision", True),
-    ("NUMBER(38,0)", False), ("text", False), ("character varying(20)", False), ("jsonb", False), ("text[]", False),
+    ("NUMBER(38,0)", True), ("text", False), ("character varying(20)", False), ("jsonb", False), ("text[]", False),
     ("integer[]", False), ("citext", False), ("STRUCT<a int64>", False), ("date_label", False),
 ])
 def test_only_types_that_cannot_hold_text_are_skipped(dtype, skipped):

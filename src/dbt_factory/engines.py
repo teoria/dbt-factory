@@ -16,7 +16,7 @@ from .util import Stop, policy, project
 LOGICAL = "main"  # what dbt's target schema is called in tickets, whatever it is called in the warehouse
 
 # Column types that cannot hold an email. Every other type is searched, so one with a new name is never skipped.
-NO_TEXT = re.compile(r"(u?(tiny|small|medium|big|huge)?int(eger)?\d*|decimal|numeric|bignumeric|double|float\d*|real|bool(ean)?|date"
+NO_TEXT = re.compile(r"(u?(tiny|small|medium|big|huge)?int(eger)?\d*|decimal|numeric|number|bignumeric|double|float\d*|real|bool(ean)?|date"
                      r"|datetime|time|timestamp\w*|interval|uuid|bytea|blob|binary)([ (][^\[<{]*)?", re.I)
 
 
@@ -34,6 +34,9 @@ def engine():
         case "bigquery":
             from .bigquery import BigQuery
             return BigQuery(config)
+        case "snowflake":
+            from .snowflake import Snowflake
+            return Snowflake(config)
     raise Stop(f"Unknown engine in factory/policy.yml: {config.get('type')}")
 
 
@@ -217,6 +220,14 @@ class Warehouse:
         space = self.space(out)
         return LOGICAL + schema.removeprefix(space) if (schema + "_").startswith(space + "_") else schema
 
+    def fold(self, identifier):
+        """The name that the server takes a schema in SQL for, written the way the factory writes names."""
+        return identifier.name
+
+    def stored(self, schema):
+        """How the server itself writes one of the factory's names."""
+        return schema
+
     def reads(self, sql):
         """Parse one SELECT and return it with the tables it reads, or refuse it."""
         exp = self.sqlglot.exp
@@ -237,7 +248,7 @@ class Warehouse:
         for t in tree.find_all(exp.Table):
             if not isinstance(t.this, exp.Identifier):
                 raise Refused(f"{t.sql()[:80]} is not a plain table")
-            if t.catalog and t.catalog.lower() != self.catalog:
+            if t.catalog and self.fold(t.args["catalog"]).lower() != self.catalog:
                 raise Refused(f"The catalog {t.catalog} is not allowed")
             if t.db or t.name.lower() not in ctes:
                 found.append(t)
@@ -247,10 +258,10 @@ class Warehouse:
         exp = self.sqlglot.exp
         tree, tables = self.reads(sql)
         for t in tables:
-            t.set("db", exp.to_identifier(self.physical(out, t.db.lower()), quoted=True))
+            t.set("db", exp.to_identifier(self.stored(self.physical(out, t.db.lower())), quoted=True))
         for c in tree.find_all(exp.Column):
             if c.db:
-                c.set("db", exp.to_identifier(self.physical(out, c.db.lower()), quoted=True))
+                c.set("db", exp.to_identifier(self.stored(self.physical(out, c.db.lower())), quoted=True))
         return tree.sql(dialect=self.dialect)
 
     def bounded(self, out, sql, rows):
@@ -289,8 +300,9 @@ class Warehouse:
                     problems.append(f"{n['name']}: setting `{k}` needs a person")
             try:
                 for t in self.reads(n.get("compiled_code") or "")[1]:
-                    if t.db not in self.sources.values() and not (t.db + "_").startswith(space + "_"):
-                        problems.append(f"{n['name']}: reads {t.db or '?'}.{t.name}, which is not in this build")
+                    db = self.fold(t.args["db"]) if t.db else ""
+                    if db not in self.sources.values() and not (db + "_").startswith(space + "_"):
+                        problems.append(f"{n['name']}: reads {db or '?'}.{t.name}, which is not in this build")
             except (self.sqlglot.errors.SqlglotError, Refused) as e:
                 problems.append(f"{n['name']}: {str(e).splitlines()[0]}")
         return problems
