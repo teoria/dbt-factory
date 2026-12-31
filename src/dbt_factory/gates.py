@@ -203,12 +203,13 @@ def personal_data(ctx):
     for schema, table, col, dtype in engine().columns(ctx.new):
         if schema in engine().sources or (schema, table) in exempt:
             continue
-        if re.search(rule["column_names"], col, re.I):
+        # A record keeps its fields' names in its type: STRUCT<email STRING>.
+        names = [col, *re.findall(r"(\w+) +\w", dtype)] if "<" in dtype else [col]
+        if any(re.search(rule["column_names"], n, re.I) for n in names):
             problems.append(f"{schema}.{table}.{col}: the column name looks like personal data")
         elif not NO_TEXT.fullmatch(dtype):
-            pattern = rule["value_pattern"].replace("'", "''")
             q = engine().quote
-            match = engine().matches(engine().as_text(q(col), dtype), pattern)
+            match = engine().matches(engine().as_text(q(col), dtype), rule["value_pattern"])
             if query(ctx.new, f"select 1 from {q(schema)}.{q(table)} where {match} limit 1")[1]:
                 problems.append(f"{schema}.{table}.{col}: the values look like personal data")
     return not problems, "\n".join(problems) or "None found outside staging"

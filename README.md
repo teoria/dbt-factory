@@ -8,7 +8,7 @@ dbt-factory is a command you install in a dbt project. It is a small ASDLC (agen
 - **Agents don't grade their own work.** Every change is built and checked by code, then a second agent tries to break it.
 - **Changes to existing numbers wait for a person.** You get one page with the plan, the checks, the rows that changed and the diff.
 
-> **Early version.** It works with DuckDB and raw data in CSV files. Support for [Postgres](#use-postgres) and [Amazon Athena](#use-amazon-athena) is experimental. It does not connect to Snowflake, BigQuery or your existing dbt profile yet.
+> **Early version.** It works with DuckDB and raw data in CSV files. Support for [Postgres](#use-postgres), [BigQuery](#use-bigquery) and [Amazon Athena](#use-amazon-athena) is experimental. It does not connect to Snowflake or your existing dbt profile yet.
 
 ## See it work
 
@@ -242,6 +242,28 @@ With large raw tables, add `sample` to the `engine` block and run `uv run factor
 - **Some runs use all data from the start:** incidents, and tickets whose checks already pass on the sample.
 
 Models must read raw tables through `source()`. Run `factory sample` again when raw tables change; a run stops if their columns no longer match. `watch`, `check` and shipping always use all data.
+
+## Use BigQuery
+
+Experimental, and **not yet tried on Google's own service**. The tests use an open source stand-in, [bigquery-emulator](https://github.com/goccy/bigquery-emulator). It shows that the SQL runs, not that sign-in, rights, cost limits and time limits work. Start with a project that holds nothing important, and please report what you find.
+
+Run `uv add 'dbt-factory[bigquery]'`, then:
+
+1. Give the factory its own service account, with these roles and no others:
+   - BigQuery Data Viewer on each raw dataset
+   - BigQuery Job User on the project
+   - a custom role on the project with only `bigquery.datasets.create`. The account becomes owner of the datasets it creates
+2. Add the `engine` block to `factory/policy.yml`. The template shows every setting. Raw datasets must be in the same Google Cloud project and location.
+3. Sign in with `gcloud auth application-default login` and name the service account in `impersonate_service_account`, for which you need the Service Account Token Creator role on it. Or point `GOOGLE_APPLICATION_CREDENTIALS` to a key file outside the project. Set `dialect = bigquery` in `.sqlfluff`.
+4. Run `uv run factory check`. It signs in, looks for the raw tables, builds the project once in datasets of its own and removes them.
+
+Tickets still say `raw.orders` and `main_marts.fct_orders`. Each build has its own datasets, and shipping builds `<schema_prefix>__<project>__prod_*`.
+
+- **Cost.** BigQuery bills for the data that a query reads. `max_gb_per_query` (100 if you leave it out) stops a larger one before it starts, in dbt too. It is a limit for one query, not for a run, so also set a daily quota on the project.
+- **Fences.** The factory reads the compiled SQL first and refuses tables outside the build, `INFORMATION_SCHEMA`, external queries and AI functions. Then it asks BigQuery for a dry run of its own queries, and refuses them if they are not a plain read or if BigQuery names a table outside the build. The service account is the fence that matters most.
+- `amount / 100` is a float in BigQuery. For money, use `numeric '100'` or cast the result to `numeric`.
+- `factory sample` works only with Postgres so far. Every round reads the full raw tables.
+- `uv run factory load-raw` copies the sample CSV files to the raw dataset. For that, the account must also be allowed to write there.
 
 ## Use Amazon Athena
 

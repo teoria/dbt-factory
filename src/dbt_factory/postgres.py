@@ -7,7 +7,7 @@ from contextlib import contextmanager
 
 import duckdb
 
-from .engines import NO_TEXT, Refused, Warehouse, quoted
+from .engines import NO_TEXT, Refused, Warehouse, literal, quoted
 from .util import DBT_TIMEOUT, Stop, policy, project
 
 PASSWORD = "FACTORY_DB_PASSWORD"
@@ -22,6 +22,7 @@ class Postgres(Warehouse):
     build_help = ("dbt compares unit test rows on Postgres as text. Write each expected number in quotes, exactly as Postgres "
                   "prints it: '25.50' for a numeric(12, 2), and '0' for a 0 that comes from coalesce(x, 0). ")
     can_sample = True
+    function_schemas = ("pg_catalog",)
     guarded = ("database", "grants", "pre-hook", "post-hook", "sql_header")
     # They read tables, files or other servers that are named inside a text, or change something outside the query.
     forbidden_functions = (r"(query|table|cursor|schema|database)_to_xml\w*|ts_stat|dblink\w*|lo_\w+|set_config|setval|nextval|"
@@ -276,14 +277,6 @@ class Postgres(Warehouse):
         secret = {SECRET: os.environ[PASSWORD]} if os.environ.get(PASSWORD) else {}
         return {"PGOPTIONS": self.options(), **secret}
 
-    def reads(self, sql):
-        tree, found = super().reads(sql)
-        exp = self.sqlglot.exp
-        for d in tree.find_all(exp.Dot):
-            if isinstance(d.expression, exp.Func) and d.this.name.lower() != "pg_catalog":
-                raise Refused(f"The function {d.sql()[:80]} belongs to a schema, and may read tables this check cannot see")
-        return tree, found
-
     def query(self, out, sql, limit=None):
         return self.run(self.translate(out, sql), limit=limit)
 
@@ -322,7 +315,7 @@ class Postgres(Warehouse):
         return f"cast({col} as text)"
 
     def matches(self, text, pattern):
-        return f"{text} ~* '{pattern}'"
+        return f"{text} ~* {literal(pattern)}"
 
     def absent(self, error):
         return getattr(error, "pgcode", None) in ("42P01", "3F000")
