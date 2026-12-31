@@ -29,6 +29,8 @@ STEPS = {
                               text={"type": "string", "description": "What must be true"},
                               sql={"type": "string", "description": "Query returning the rows that are WRONG"})},
                           questions=LIST)),
+    # No tools at all: it gets the names of tables and columns, and nothing else.
+    "sql": ("", schema(sql={"type": "string", "description": "One SELECT, or empty if the tables cannot answer"}, note=TEXT)),
 }
 
 

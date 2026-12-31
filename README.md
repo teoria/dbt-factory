@@ -146,6 +146,9 @@ Put `uv run` before each one.
 | `factory ship TICKET` | Ships a low-risk change that `--no-ship` held back |
 | `factory watch --raw FOLDER` | Tests new raw data, and writes a draft [incident ticket](#incidents) for each failure |
 | `factory load-raw` | Copies the raw CSV files to the warehouse, once (not for DuckDB) |
+| `factory ask "QUESTION"` | Turns a question into SQL and shows what it would read. Runs nothing by itself |
+| `factory query "SQL"` | Runs one read-only SELECT on the raw tables and the shipped models |
+| `factory tables` | Lists those tables and their columns |
 | `factory sample` | Copies a small, masked part of the raw tables, for runs to build on (Postgres) |
 | `factory check` | Tests the warehouse connection and builds the project once, without Claude |
 | `factory status` | Lists every run with its result and cost |
@@ -188,6 +191,22 @@ The factory keeps its work in `.factory/`, which git ignores.
 ## Cost
 
 In our runs of the example project, a ticket cost between $0.04 and $0.67. One ticket uses several agent sessions, and `session_budget_usd` in `factory/policy.yml` caps each session at $1.50 by default. Set `FACTORY_MODEL` to choose the Claude model.
+
+## Ask questions about the data
+
+```bash
+uv run factory ask "How much did each region pay last month?"
+uv run factory query "select region, count(*) from main_staging.stg_customers group by region"
+```
+
+`ask` gives Claude your question and the names, types and dbt descriptions of the tables. It gets no rows and no tools. The database checks the SQL without running it, and you see the SQL, how the question was read, and on Postgres how large the tables are. In a terminal it then asks whether to run it.
+
+`query` returns at most 1,000 rows and stops after 30 seconds; change that with `--rows` and `--seconds`. Athena has no time limit per query, so set a limit on data scanned in its workgroup. Results stay on your computer, and they are not masked.
+
+- `--local` uses a model on your computer instead of Claude. Set `FACTORY_LOCAL_MODEL` to its name. The address is Ollama's by default, and `FACTORY_LOCAL_URL` changes it for LM Studio or llama.cpp.
+- `--sample` looks at the [sample](#work-on-a-sample) instead.
+- `--json` is for other programs. An error is `{"error": "..."}` with exit code 1. Numbers with decimals and dates come as text.
+- On Postgres, `query_user` under `engine` names a separate role for `query`. It needs to read the raw schemas and the production schemas.
 
 ## Use Postgres
 
