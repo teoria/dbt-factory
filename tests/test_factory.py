@@ -459,3 +459,34 @@ def test_timeout_ends_the_run_as_an_error(factory, limit, agent, message):
     run = json.loads((factory.root / ".factory/runs/DATA-102/run.json").read_text())
     assert run["status"] == "error" and message in run["note"]
     assert "**error**" in factory.cli("review", "DATA-102")
+
+
+def test_paid_answers_are_reused_only_for_the_same_files(factory, tmp_path_factory, monkeypatch):
+    tmp = tmp_path_factory.mktemp("live")
+    (tmp / "claude").symlink_to(SAMPLE.parent / "airflow/fake_claude.py")
+    monkeypatch.setenv("PATH", f"{tmp}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FACTORY_FAKE_LOG", str(tmp / "log"))
+    monkeypatch.setenv("FACTORY_FAKE_ANSWERS", str(SAMPLE / "factory/recordings"))
+
+    def go(*extra):
+        out = factory.cli("run", "DATA-102", "--no-ship", "--resume", str(tmp / "paid"), *extra)
+        asked = len((tmp / "log").read_text().splitlines())
+        (tmp / "log").write_text("")
+        return out, json.loads((factory.root / ".factory/runs/DATA-102/run.json").read_text()), asked
+
+    out, run, asked = go()
+    assert (run["status"], run["cost_usd"], asked) == ("awaiting_approval", 0.75, 3), out
+    out, run, asked = go()
+    assert (run["status"], run["cost_usd"], asked) == ("awaiting_approval", 0.75, 0), out
+    # Another decision, or other code to start from, makes the old answers worthless.
+    out, run, asked = go("--decision", "Count refunds too")
+    assert asked == 3 and "Count refunds too" in factory.cli("review", "DATA-102"), out
+    (factory.root / "models/marts/other.sql").write_text("select 1 as a\n")
+    factory.commit("something else")
+    assert go()[2] == 3
+    out, run, asked = go("--max-usd", "0.10")
+    assert run["status"] == "awaiting_approval" and asked == 0, out  # all paid for, so nothing left to refuse
+
+
+def test_resume_does_not_mix_with_recordings(factory):
+    assert "--resume only works with live answers" in factory.cli("run", "DATA-101", "--agent", "replay", "--resume", "x")

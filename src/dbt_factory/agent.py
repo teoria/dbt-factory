@@ -2,9 +2,10 @@
 import json
 import os
 import subprocess
+import uuid
 
 from .engines import engine
-from .util import Stop, git, project, settings
+from .util import OverBudget, Stop, git, project, settings
 
 CLAUDE_TIMEOUT = 1200  # seconds
 TEXT, LIST = {"type": "string"}, {"type": "array", "items": {"type": "string"}}
@@ -34,8 +35,9 @@ STEPS = {
 
 def ticket_text(ticket):
     decision = proof = ""
-    if ticket.get("fixes"):
+    if ticket.get("decision"):
         decision = f"\n\nWhat a person decided: {ticket['decision']}"
+    if ticket.get("fixes"):
         proof = f"- The existing dbt check `{ticket['fixes']}` passes on the new raw data, without being removed\n"
     return (f"\n# Ticket {ticket['id']}: {ticket['title']}\n\n{ticket['problem']}{decision}\n\nDone when:\n" + proof
             + "".join(f"- {c['text']}\n" for c in ticket["done_when"])
@@ -141,23 +143,62 @@ def claude(step, prompt, work, budget):
     try:
         p = subprocess.run(cmd, cwd=work, input=prompt, capture_output=True, text=True, timeout=CLAUDE_TIMEOUT)
     except FileNotFoundError:
-        raise Stop("Claude Code is not installed. Install it, or use --agent replay.")
+        stop = Stop("Claude Code is not installed. Install it, or use --agent replay.")
+        stop.cost = 0
+        raise stop
     except subprocess.TimeoutExpired:
         raise Stop(f"The {step} session took longer than {CLAUDE_TIMEOUT} seconds and was stopped.")
+    out = {}
     try:
         out = json.loads(p.stdout)
         return out["structured_output"], round(out.get("total_cost_usd", 0), 4)
     except (json.JSONDecodeError, KeyError, TypeError):
-        raise Stop(f"The {step} session did not finish: {(p.stdout or p.stderr)[-600:]}")
+        stop = Stop(f"The {step} session did not finish: {(p.stdout or p.stderr)[-600:]}")
+        stop.cost = out.get("total_cost_usd") if isinstance(out, dict) else None
+        raise stop
 
 
 class Team:
     """Runs the sessions, or replays recorded ones so the example works offline and costs nothing."""
 
-    def __init__(self, ticket_id, work, mode, record, budget):
+    def __init__(self, ticket_id, work, mode, record, budget, limit=None, saved=None):
         self.dir = project().root / "factory/recordings" / ticket_id
         self.work, self.mode, self.record, self.budget = work, mode, record, budget
-        self.cost, self.count = 0.0, {}
+        self.count, self.limit, self.saved = {}, limit, saved
+        # Every session and what it cost, or could have cost if it was cut off. With `saved`, earlier tries count too.
+        self.spent = json.loads((saved / "spent.json").read_text()) if saved and (saved / "spent.json").exists() else {}
+
+    @property
+    def cost(self):
+        return sum(self.spent.values())
+
+    def pay(self, session, usd):
+        self.spent[session] = usd
+        if self.saved:
+            self.saved.mkdir(parents=True, exist_ok=True)
+            write(self.saved / "spent.json", json.dumps(self.spent))
+
+    def session(self, step, n, prompt):
+        """One paid session, inside what is left of the ticket's budget."""
+        cap = self.budget
+        if self.limit is not None:
+            left = self.limit - self.cost
+            if left < 0.05:
+                raise OverBudget(f"The budget for this ticket (${self.limit:.2f}) is spent.")
+            cap = round(min(cap, left), 2)
+        name = f"{step}-{n}-{uuid.uuid4().hex[:8]}"
+        # Counted in full until the real cost is known, so a run that is cut off cannot hide what it spent.
+        self.pay(name, cap)
+        if self.saved:
+            print(f"    asking Claude: {step} {n}, at most ${cap:.2f}", flush=True)
+        try:
+            result, cost = claude(step, prompt, self.work, cap)
+        except Stop as e:
+            if getattr(e, "cost", None) is not None:
+                self.pay(name, e.cost)
+            raise
+        self.pay(name, cost)
+        return result
 
     def ask(self, step, prompt):
         n = self.count[step] = self.count.get(step, 0) + 1
@@ -169,14 +210,36 @@ class Team:
                 git("apply", "--whitespace=nowarn", f"--directory={project().prefix}", cwd=self.work, stdin=patch.read_text())
             return json.loads(answer.read_text())
         before = snapshot(self.work)
-        result, cost = claude(step, prompt, self.work, self.budget)
-        self.cost += cost
+        if self.saved:
+            return self.resume(step, n, prompt, before)
+        result = self.session(step, n, prompt)
         if self.record:
             self.dir.mkdir(parents=True, exist_ok=True)
             answer.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
             if diff := git("diff", "--binary", "--relative", before, snapshot(self.work), cwd=self.work):
                 patch.write_text(diff + "\n")
         return result
+
+    def resume(self, step, n, prompt, before):
+        """Use the answer an earlier try paid for, if it was given for exactly the same files. Otherwise ask and save it."""
+        file = self.saved / f"{step}-{n}.json"
+        if file.exists() and (old := json.loads(file.read_text()))["before"] == before:
+            print(f"    {step} {n}: using the answer already paid for", flush=True)
+            if old["patch"]:
+                # From the top, because git skips files outside the folder it is run in.
+                git("apply", "--whitespace=nowarn", cwd=git("rev-parse", "--show-toplevel", cwd=self.work), stdin=old["patch"])
+            return old["answer"]
+        answer = self.session(step, n, prompt)
+        patch = git("diff", "--binary", "--no-relative", before, snapshot(self.work), cwd=self.work)
+        write(file, json.dumps({"before": before, "answer": answer, "patch": patch and patch + "\n"}))
+        return answer
+
+
+def write(file, text):
+    """Write a whole file or nothing, because something else may be copying it."""
+    tmp = file.with_suffix(".tmp")
+    tmp.write_text(text)
+    tmp.replace(file)
 
 
 def snapshot(work):

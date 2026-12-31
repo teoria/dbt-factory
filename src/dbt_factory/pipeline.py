@@ -1,4 +1,5 @@
 """Ticket in, reviewed change out."""
+import hashlib
 import json
 import re
 import shutil
@@ -10,20 +11,22 @@ import yaml
 from . import agent, gates
 from .agent import snapshot
 from .engines import engine
-from .util import BOT, Stop, dbt, dbt_results, git, manifest, policy, project, state_dir
+from .util import BOT, OverBudget, Stop, dbt, dbt_results, git, manifest, policy, project, settings, state_dir
 
 
 def say(text):
     print(text, flush=True)
 
 
-def load_ticket(ticket_id):
+def load_ticket(ticket_id, decision=None):
     if not re.fullmatch(r"[A-Z]+-[A-Z0-9-]+", ticket_id):
         raise Stop("Ticket ids look like DATA-101.")
     path = project().root / "factory/tickets" / f"{ticket_id}.yml"
     if not path.exists():
         raise Stop(f"No such ticket: {path}")
     t = yaml.safe_load(path.read_text())
+    if decision:
+        t["decision"] = "\n".join(filter(None, [t.get("decision"), decision]))
     if t.get("status") != "ready":
         raise Stop(f"{ticket_id} is a draft. A person must fill it in and set status: ready.")
     if t.get("fixes") and not t.get("decision"):
@@ -57,8 +60,8 @@ def check_committed():
         raise Stop(f"The dbt project has uncommitted changes. Commit them first.\n{dirty}")
 
 
-def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
-    ticket, rules, out = load_ticket(ticket_id), policy(), run_dir(ticket_id)
+def _run(ticket_id, agent_name="claude", record=False, auto_ship=True, decision=None, budget=None, saved=None):
+    ticket, rules, out = load_ticket(ticket_id, decision), policy(), run_dir(ticket_id)
     if ticket.get("raw_data") and engine().name != "DuckDB" and Path(ticket["raw_data"]) != Path(rules["raw_data"]):
         raise Stop(f"{ticket_id} has its own raw_data folder. That only works with DuckDB: on Athena a run reads the raw schema.")
     engine()  # stops here on a bad setting, before the run is saved as running
@@ -70,6 +73,8 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
     shutil.rmtree(out, ignore_errors=True)
     state = {"id": ticket_id, "title": ticket["title"], "target": git("branch", "--show-current"),
              "base": git("rev-parse", "HEAD"), "branch": branch, "status": "running", "rounds": [], "cost_usd": 0}
+    if ticket.get("decision"):
+        state["decision"] = ticket["decision"]
     say(f"\n{ticket_id}: {ticket['title']}")
     git("worktree", "add", "-B", branch, str(tree), "HEAD")
     work = tree / project().prefix
@@ -103,7 +108,11 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
         return finish(state, "needs_human", "The ticket checks already pass without any change, so they prove nothing.")
 
     base_tree = snapshot(work)
-    team = agent.Team(ticket_id, work, agent_name, record, rules["session_budget_usd"])
+    if saved:
+        # Answers only fit the ticket and the rules they were given for. The files are checked for each answer.
+        asked = json.dumps([ticket, rules, settings("agent_rules.md")], sort_keys=True, default=str)
+        saved = Path(saved).resolve() / hashlib.sha256(asked.encode()).hexdigest()[:12]
+    team = agent.Team(ticket_id, work, agent_name, record, rules["session_budget_usd"], budget, saved)
     say("  plan")
     plan = state["plan"] = team.ask("plan", agent.plan_prompt(ticket))
     state["cost_usd"] = round(team.cost, 4)
@@ -182,7 +191,7 @@ def run(ticket_id, *args, **kwargs):
         # Never leave a run marked "running" after it stopped, whatever stopped it. Ctrl-C counts too.
         f = run_dir(ticket_id) / "run.json"
         if f.exists() and (state := load_run(ticket_id))["status"] == "running":
-            finish(state, "error", str(e) or type(e).__name__)
+            finish(state, "blocked" if isinstance(e, OverBudget) else "error", str(e) or type(e).__name__)
         raise
     finally:
         # The review page is already written, so the tables built for it are no longer needed.
@@ -208,6 +217,8 @@ def write_review(state):
 def review(s):
     """One page with what a reviewer needs to decide."""
     md = [f"# {s['id']}: {s['title']}", "", f"**{s['status']}**: {s['note']}", ""]
+    if s.get("decision"):
+        md += ["## What a person decided", "", s["decision"], ""]
     if plan := s.get("plan"):
         md += ["## Plan", "", plan["goal"], "", agent.bullets(plan["changes"]), "", "Taken for granted:", "",
                agent.bullets(plan["assumptions"]), ""]

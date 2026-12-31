@@ -169,3 +169,25 @@ def test_a_ticket_cannot_bring_its_own_raw_data(tmp_path, monkeypatch):
     finally:
         for f in (engines.engine, util.project):
             f.cache_clear()
+
+
+def test_a_namespace_keeps_runs_of_the_same_ticket_apart(athena, monkeypatch):
+    plain = athena.space(STATE / "runs/DATA-1")
+    monkeypatch.setenv("FACTORY_NAMESPACE", "r1")
+    mine = "poc__r1__run_data_1__base_marts"
+    pager = type("Pg", (), {"paginate": lambda s: [{"DatabaseList": [{"Name": n} for n in (
+        mine, "poc__run_data_1__base_marts", "poc__r2__run_data_1__base_marts")]}]})()
+    athena.glue = type("G", (), {"get_paginator": lambda s, n: pager})()
+    assert plain == "poc__run_data_1" and athena.databases(STATE / "runs/DATA-1") == [mine]
+    assert athena.logical(STATE / "runs/DATA-1/base", mine) == "main_marts"
+    assert athena.space(STATE / "prod") == "poc__prod"  # there is one production, whoever builds it
+    monkeypatch.setenv("FACTORY_NAMESPACE", "a__b")
+    with pytest.raises(engines.Stop):
+        athena.space(STATE / "runs/DATA-1")
+
+
+def test_dbt_gets_the_aws_sign_in_and_nothing_else(athena, monkeypatch):
+    monkeypatch.setenv("AWS_ROLE_ARN", "role")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "secret")
+    assert athena.env()["AWS_ROLE_ARN"] == "role" and all(k.startswith("AWS_") for k in athena.env())
+    assert engines.DuckDB().env() == {}

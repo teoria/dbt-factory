@@ -21,6 +21,10 @@ class Stop(Exception):
     """An expected reason to stop, shown to the person without a traceback."""
 
 
+class OverBudget(Stop):
+    """The money for this ticket is spent. Trying again would not help."""
+
+
 @cache
 def project():
     """The dbt project the command was run from. It may be a whole repository or a folder in one."""
@@ -84,7 +88,7 @@ def dbt(command, folder: Path, out: Path, *options):
             [str(Path(sys.executable).parent / "dbt"), "--no-use-colors", command,
              "--project-dir", str(folder), "--profiles-dir", str(out),
              "--target-path", str(out / "target"), "--log-path", str(out / "logs"), *options],
-            env=clean_env(), capture_output=True, text=True, timeout=limit)
+            env=clean_env() | engine().env(), capture_output=True, text=True, timeout=limit)
     except subprocess.TimeoutExpired:
         raise Stop(f"dbt {command} took longer than {limit} seconds and was stopped. "
                    "Raise dbt_timeout_seconds in factory/policy.yml if it needs more.")

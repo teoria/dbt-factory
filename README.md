@@ -144,9 +144,13 @@ Put `uv run` before each one.
 | `factory review TICKET` | Shows what an approver needs to know |
 | `factory approve TICKET --by NAME` | Approves a waiting change and ships it |
 | `factory ship TICKET` | Ships a low-risk change that `--no-ship` held back |
+| `factory run TICKET --decision TEXT` | Runs it again with your answer to what stopped it |
+| `factory airflow-dag` | Prints a DAG that [runs tickets in Airflow](#run-it-in-airflow) |
 | `factory watch --raw FOLDER` | Tests new raw data, and writes a draft [incident ticket](#incidents) for each failure |
 | `factory load-raw` | Copies the raw CSV files to Athena, once |
 | `factory status` | Lists every run with its result and cost |
+
+`run --max-usd 5` caps what a whole ticket may cost, and `run --resume FOLDER` keeps paid answers in a folder so that a second try does not pay for them again.
 
 `run --record` saves the agents' answers, and `replay TICKET` runs them again without calling Claude.
 
@@ -199,6 +203,51 @@ Tickets still say `raw.orders` and `main_marts.fct_orders`, in Athena SQL. Each 
 
 Athena has no sandbox like DuckDB's. The factory reads the compiled SQL and refuses tables outside the build before it runs anything, but dbt still uses your AWS credentials. Use a profile that can only reach the factory's schemas and folder, and a workgroup with a limit on data scanned.
 
+## Run it in Airflow
+
+You start a run with a ticket id, and a passed ticket becomes a pull request. **Nothing is merged and production is not built.** Merging the pull request is the approval, and your usual deployment takes it from there.
+
+```
+check -> work -> open_pull_request
+              -> ask -> answer -> run_again     (when the ticket needs a person)
+```
+
+It needs Airflow 3.1 or newer, on any host whose workers can run your own programs. The tests run on 3.4.1 and 3.1.8.
+
+1. **On the workers**, install git, [Claude Code](https://code.claude.com/docs/en/setup), and dbt-factory in an environment of its own, so that dbt and Airflow cannot upset each other's packages:
+
+   ```bash
+   uv venv /opt/dbt-factory && uv pip install --python /opt/dbt-factory/bin/python dbt-factory
+   ```
+
+   Use `'dbt-factory[athena]'` for Athena.
+2. **Add two Airflow connections** of type Generic, each with only a password. They can live in your secrets backend.
+
+   | Connection | Password |
+   |---|---|
+   | `factory_github` | A fine-grained GitHub token for this one repository, with read and write access to Contents and Pull requests |
+   | `factory_claude` | An Anthropic API key, or a token from `claude setup-token`, which uses your Claude plan and lasts a year |
+
+3. **Add the DAG** to your DAGs folder with `uv run factory airflow-dag > dags/dbt_factory_dag.py`. At the bottom of the file, write one line for each dbt project:
+
+   ```python
+   factory_dag("shop_factory", repo="me/shop", project_dir="analytics", answers="s3://aws_default@my-bucket/factory-answers")
+   ```
+
+   `answers` is where paid answers are kept. The default is a folder on the worker, which is only right if you have one worker. The other settings are described in the file.
+4. **Trigger it** with a ticket that is committed to `main` and `ready`. Tick `replay` to try it for free, if the project has recorded answers for that ticket.
+
+What to expect:
+
+- **One worker does the whole ticket**, in a fresh clone that is deleted afterwards. Only the pushed branch goes on to the next task.
+- **Retries do not pay twice.** Each answer from Claude is saved as soon as it is in, and used again if the files are still the same. The session that was cut off is asked again.
+- **Cost** is capped at `max_usd` for one run, $5 by default, over all its tries. A session that was cut off counts for its full cap.
+- **A question waits under Required Actions** for up to seven days without holding a worker. Your answer starts a new run of the same ticket, with its own budget. On Airflow 3.1 the form also shows the DAG's own fields; leave them as they are. Airflow 3.1 and 3.2 need the triggerer running for this.
+- **One ticket at a time** for each DAG, unless you raise `at_once`. A ticket that already has an open pull request is refused before it costs anything.
+- **On Athena**, each run has its own schemas, so runs in other projects or on your laptop cannot remove its tables. If the policy names an `aws_profile` that the workers do not have, add `env={"FACTORY_AWS_PROFILE": ""}` to use the worker's own AWS role. A worker that is killed outright on its last try leaves its schemas behind.
+
+The GitHub token and Airflow's own settings are never passed to the factory, so neither Claude nor dbt can see them. This is still not a container: use a separate worker queue or the Kubernetes executor if you need more.
+
 ## Before you use it on real data
 
 - **What Claude sees.** Agents can read every file committed in the project, including raw CSV files. Do not commit data you may not send to Claude.
@@ -214,6 +263,15 @@ Athena has no sandbox like DuckDB's. The factory reads the compiled SQL and refu
 git clone https://github.com/teoria/dbt-factory
 cd dbt-factory
 uv run pytest -n 4 tests
+```
+
+The Airflow tests start a real Airflow, so they need one in an environment of its own:
+
+```bash
+uv venv .venv-airflow --python 3.12
+uv pip install --python .venv-airflow/bin/python pytest apache-airflow==3.4.1 \
+  -c https://raw.githubusercontent.com/apache/airflow/constraints-3.4.1/constraints-3.12.txt
+.venv-airflow/bin/python -m pytest tests/airflow
 ```
 
 The tests run the real factory on `tests/project`, with recorded answers standing in for Claude, so they are free. Many of them play a careless or hostile agent and check that it gets stopped. The checks are in `src/dbt_factory/gates.py`, and the prompts are in `src/dbt_factory/agent.py`.

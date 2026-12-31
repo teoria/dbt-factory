@@ -2,6 +2,7 @@
 
 Each build has its own folder (`out`) and, through the engine, its own set of tables, so two builds can be compared.
 """
+import os
 import re
 from functools import cache
 from pathlib import Path
@@ -82,6 +83,9 @@ class DuckDB:
     def usage(self):
         return {}
 
+    def env(self):
+        return {}
+
 
 class Athena:
     """One group of Glue databases per build. Raw tables are read where they are and never copied per build."""
@@ -109,7 +113,9 @@ class Athena:
             raise Stop("engine.s3_dir must be a folder in a bucket, not a whole bucket.")
         self.c, self.s3_dir, self.sqlglot = config, config["s3_dir"].rstrip("/"), sqlglot
         self.workgroup = config.get("workgroup", "primary")
-        self.session = boto3.Session(profile_name=config.get("aws_profile"), region_name=config["region"])
+        # Another machine may sign in another way: FACTORY_AWS_PROFILE names its profile, or is empty for the default.
+        config["aws_profile"] = os.environ.get("FACTORY_AWS_PROFILE", config.get("aws_profile")) or None
+        self.session = boto3.Session(profile_name=config["aws_profile"], region_name=config["region"])
         self.con = pyathena.connect(session=self.session, region_name=config["region"], work_group=self.workgroup,
                                     s3_staging_dir=f"{self.s3_dir}/results/", schema_name=config["raw_schema"],
                                     poll_interval=0.3)
@@ -124,6 +130,11 @@ class Athena:
         Parts are joined by two underscores, which a ticket id can never contain, so tickets cannot overlap.
         """
         parts = [re.sub(r"[^a-z0-9]+", "_", p.lower()) for p in folder.relative_to(project().state).parts]
+        # Runs of the same ticket on two machines, or in two projects, stay apart if each has its own namespace.
+        if (own := os.environ.get("FACTORY_NAMESPACE")) and parts[0] != "prod":
+            if not re.fullmatch(r"[a-z0-9]+", own) or own in ("runs", "drafts", "watch", "prod"):
+                raise Stop("FACTORY_NAMESPACE may only hold lowercase letters and digits.")
+            parts.insert(0, own)
         return "__".join([self.c["schema_prefix"], *parts]).replace("__runs__", "__run_")
 
     def owned(self, folder, name):
@@ -302,6 +313,10 @@ class Athena:
             except (self.sqlglot.errors.SqlglotError, Refused) as e:
                 problems.append(f"{n['name']}: {str(e).splitlines()[0]}")
         return problems
+
+    def env(self):
+        """How dbt signs in to AWS when there is no profile, as on a server. Agents may not use env_var in models."""
+        return {k: v for k, v in os.environ.items() if k.startswith("AWS_")}
 
     def usage(self):
         return {"queries": self.queries, "scanned_mb": round(self.scanned / 1e6, 3)}
