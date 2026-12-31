@@ -31,6 +31,9 @@ def engine():
         case "postgres":
             from .postgres import Postgres
             return Postgres(config)
+        case "bigquery":
+            from .bigquery import BigQuery
+            return BigQuery(config)
     raise Stop(f"Unknown engine in factory/policy.yml: {config.get('type')}")
 
 
@@ -107,7 +110,7 @@ class DuckDB:
         return f"cast({col} as varchar)"
 
     def matches(self, text, pattern):
-        return f"regexp_matches({text}, '{pattern}', 'i')"
+        return f"regexp_matches({text}, {literal(pattern)}, 'i')"
 
     def absent(self, error):
         """Whether a query failed because the table is not there."""
@@ -144,6 +147,7 @@ class Warehouse:
     max_name = 255  # the longest schema name the server keeps
     guarded = ()  # settings that would let a model reach outside its build
     forbidden_functions = None  # a pattern
+    function_schemas = ()  # where functions with a schema in front may come from
 
     can_sample = False
     sampled = False  # whether raw.* means the sample right now
@@ -226,6 +230,9 @@ class Warehouse:
         for f in tree.find_all(exp.Anonymous):
             if f.name.lower() in ("table", "query") or self.forbidden_functions and re.fullmatch(self.forbidden_functions, f.name, re.I):
                 raise Refused(f"The function {f.name} is not allowed")
+        for d in tree.find_all(exp.Dot):
+            if isinstance(d.expression, exp.Func) and d.this.name.lower() not in self.function_schemas:
+                raise Refused(f"The function {d.sql()[:80]} belongs to a schema, and may read tables this check cannot see")
         ctes = {c.alias.lower() for c in tree.find_all(exp.CTE)}
         for t in tree.find_all(exp.Table):
             if not isinstance(t.this, exp.Identifier):
@@ -294,6 +301,10 @@ class Warehouse:
     def env(self):
         """What dbt needs to sign in, besides its profile."""
         return {}
+
+
+def literal(text):
+    return "'" + text.replace("'", "''") + "'"
 
 
 def quoted(name):
@@ -435,7 +446,7 @@ class Athena(Warehouse):
         return col if dtype.lower().startswith(("varchar", "string", "char")) else f"json_format(cast({col} as json))"
 
     def matches(self, text, pattern):
-        return f"regexp_like({text}, '(?i){pattern}')"
+        return f"regexp_like({text}, {literal('(?i)' + pattern)})"
 
     def absent(self, error):
         return any(code in str(error) for code in ("TABLE_NOT_FOUND", "SCHEMA_NOT_FOUND"))

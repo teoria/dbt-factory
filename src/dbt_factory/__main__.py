@@ -32,7 +32,8 @@ def answer(o):
     if not found["sql"]:
         return
     if size := found["estimate"]:
-        amount = f"about {size['rows']} rows, {size['mb']} MB" if "mb" in size else "size not known before it runs"
+        parts = [f"{size['rows']} rows"] * ("rows" in size) + [f"{size['mb']} MB"] * ("mb" in size)
+        amount = "about " + ", ".join(parts) if parts else "size not known before it runs"
         print(f"\nReads {', '.join(size['tables']) or 'no table'}: {amount}", flush=True)
     if sys.stdin.isatty() and input("\nRun it? [y/N] ").strip().lower() == "y":
         print(ask.show(ask.query(found["sql"], o.sample)), flush=True)

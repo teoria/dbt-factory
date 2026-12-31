@@ -31,6 +31,10 @@ athena = [
     "dbt-athena>=1.10",
     "sqlglot>=30",
 ]
+bigquery = [
+    "dbt-bigquery>=1.10",
+    "sqlglot>=30",
+]
 postgres = [
     "dbt-postgres>=1.10",
     "sqlglot>=30",

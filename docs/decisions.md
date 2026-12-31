@@ -4,7 +4,7 @@ Why the factory works the way it does with warehouses. Newest first.
 
 ## Warehouses beyond DuckDB (2026-12-31)
 
-1. **Postgres first, then BigQuery and Snowflake.** Postgres can be tested for free on every change, on a real server. The order of the other two is open.
+1. **Postgres first, then BigQuery and Snowflake.** Postgres can be tested for free on every change, on a real server. BigQuery came second, because a free stand-in runs dbt's real SQL for it.
 2. **A sample lives in the warehouse**, in a small schema of its own, not in a DuckDB file. Models then run in the SQL they ship in, and no data leaves the warehouse.
 3. **No SQL translator of our own.** Models stay in the warehouse's SQL. In a trial, 50 of 56 warehouse expressions ran on DuckDB after translation, and some gave wrong answers without an error. We wait for dbt's own local mode.
 4. **With a sample, the changed models and everything that depends on them are built on the full data before the pull request.** A sample alone can hide a problem.
@@ -27,3 +27,14 @@ Why the factory works the way it does with warehouses. Newest first.
 - **Columns are followed from a model back to its raw table only through plain copies** (`id as order_id`, a cast, a CTE). Anything else is reported, not guessed.
 - **Masks use a random salt that is thrown away.** With a plain hash, anyone could hash a known email and look for it. An email becomes another email, so the personal data check still works on the sample.
 - **All rows are compared by the server** on all data, because they may not fit in memory.
+
+### BigQuery
+
+Nobody here uses BigQuery yet, so it was built against [bigquery-emulator](https://github.com/goccy/bigquery-emulator), an open source stand-in. `tests/bigquery_stand_in.py` lists where that one answers differently, and corrects it.
+
+- **Not proven on the real service:** sign-in, impersonation, the roles in the README, the dry run fence, the cost limit and the time limit. The tests only show that the factory asks for them.
+- **A dry run comes before each of the factory's own queries.** BigQuery has no read-only session. A dry run is free and says what kind of statement it is and which tables it reads, so it is a second opinion on our own reading of the SQL.
+- **Raw tables must be in the same project as the builds.** Tables are then always `dataset.table`, and any name with a project in it can be refused.
+- **Only table names change in a query, inside its own text.** sqlglot reads the SQL, but writes `numeric(10, 2)` back as `numeric`. That no longer rounds, so a check could give another answer.
+- **Google's tools do the sign-in.** The factory never asks for a key, and agents never see one.
+- **100 GB per query unless you say otherwise.** Large enough for most models, small enough that a mistake costs little.
