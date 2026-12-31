@@ -2,6 +2,7 @@
 import json
 import re
 import shutil
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +11,8 @@ import yaml
 
 from . import agent, gates
 from .agent import snapshot
-from .engines import engine
+from .engines import engine, using_sample
+from .sample import make as make_sample
 from .util import BOT, Stop, dbt, dbt_results, git, manifest, policy, project, state_dir
 
 
@@ -115,6 +117,8 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
     usual = project().root / rules["raw_data"]
     raw = project().root / (ticket.get("raw_data") or rules["raw_data"])
     base, usual_base, before = out / "base", None, None
+    # An incident is about rows that failed today, and the sample may not hold them.
+    engine().sampled = engine().has_sample and not ticket.get("fixes")
     engine().prepare(base, raw)
     if ticket.get("fixes"):
         # The project is expected to fail on this data. The change must fix that and make nothing else worse.
@@ -127,6 +131,11 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
     else:
         build_before(work, base)
     gates.check_base(base)
+    if engine().sampled and not gates.failed_checks(ticket, base):
+        say("  The ticket checks pass on the sample, so this run uses all data.")
+        engine().sampled = False
+        engine().prepare(base, raw)
+        build_before(work, base)
     if raw.resolve() != usual.resolve():
         usual_base = out / "usual-base"
         engine().prepare(usual_base, usual)
@@ -160,14 +169,14 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
         ctx = SimpleNamespace(
             ticket=ticket, policy=rules, work=work, base=base, new=out / f"round-{n}", diff=[], plan=plan,
             before=before, usual_base=usual_base,
-            team=team, probes=probes, patch=git("diff", base_tree, after),
+            team=team, probes=probes, raw=raw, original=lambda: original(ticket_id, state["base"]), patch=git("diff", base_tree, after),
             changed=[inside(line.split("\t")[2]) for line in stat],
             lines=sum(int(x) for line in stat for x in line.split("\t")[:2] if x.isdigit()))
         engine().prepare(ctx.new, raw)
         if usual_base:
             engine().prepare(ctx.new / "usual", usual)
         feedback = None
-        for name, gate in gates.GATES:
+        for name, gate in gates.GATES + ([("All data", gates.full_data)] if engine().sampled else []):
             step(state, "verify" if gate is gates.independent_test else "test", round=n, check=name)
             try:
                 passed, detail = gate(ctx)
@@ -211,9 +220,26 @@ def inside(path):
     return path.removeprefix(prefix + "/") if path.startswith(prefix + "/") else f"../{path}"
 
 
+@contextmanager
+def original(ticket_id, commit):
+    """The project as it was before the change, in a folder of its own."""
+    tree = state_dir() / "work" / f"{ticket_id}-base"
+    git("worktree", "remove", "--force", str(tree), check=False)
+    shutil.rmtree(tree, ignore_errors=True)
+    git("worktree", "prune")
+    git("worktree", "add", "--detach", str(tree), commit)
+    try:
+        if project().has_packages:
+            shutil.copytree(project().root / project().packages, tree / project().prefix / project().packages, dirs_exist_ok=True)
+        yield tree / project().prefix
+    finally:
+        git("worktree", "remove", "--force", str(tree), check=False)
+
+
 def run(ticket_id, *args, **kwargs):
     try:
-        return _run(ticket_id, *args, **kwargs)
+        with using_sample(True):  # a run may still choose all data
+            return _run(ticket_id, *args, **kwargs)
     except BaseException as e:
         # Never leave a run marked "running" after it stopped, whatever stopped it. Ctrl-C counts too.
         f = run_dir(ticket_id) / "run.json"
@@ -316,8 +342,9 @@ def ship(ticket_id):
     save_run(s)
     write_review(s)
     prod = state_dir() / "prod"
-    engine().prepare(prod, project().root / policy()["raw_data"])
-    ok, log = dbt("build", project().root, prod)
+    with using_sample(False):
+        engine().prepare(prod, project().root / policy()["raw_data"])
+        ok, log = dbt("build", project().root, prod)
     built = f"production build {'passed' if ok else 'FAILED'}"
     s["note"] = f"Merged into {s['target']}, {built}. {checked}"
     save_run(s)
@@ -373,6 +400,17 @@ def load_raw():
         raise Stop("DuckDB loads the CSV files by itself on every run.")
     for line in engine().load_raw(project().root / policy()["raw_data"], state_dir() / "load"):
         say(f"  {line}")
+
+
+def sample():
+    """Fill the sample schemas from the raw tables, with personal data masked."""
+    if not engine().has_sample:
+        raise Stop("Set `sample` under engine in factory/policy.yml first. It works with Postgres for now.")
+    out = state_dir() / "drafts/sample"
+    engine().prepare(out, project().root / policy()["raw_data"])
+    say(f"{engine().name}: choosing rows")
+    make_sample(out, say)
+    say("Runs now use the sample, and look at all data once before a change is ready.")
 
 
 def check():

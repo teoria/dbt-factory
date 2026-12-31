@@ -163,6 +163,7 @@ Put `uv run` before each one.
 | `factory ship TICKET` | Ships a low-risk change that `--no-ship` held back |
 | `factory watch --raw FOLDER` | Tests new raw data, and writes a draft [incident ticket](#incidents) for each failure |
 | `factory load-raw` | Copies the raw CSV files to the warehouse, once (not for DuckDB) |
+| `factory sample` | Copies a small, masked part of the raw tables, for runs to build on (Postgres) |
 | `factory check` | Tests the warehouse connection and builds the project once, without Claude |
 | `factory status` | Lists every run with its result and cost |
 
@@ -246,6 +247,17 @@ Postgres has no sandbox like DuckDB's either, so there are three fences. The fac
 
 - If your project has its own `generate_schema_name`, let it use the default names when `target.name` is `factory`. Otherwise the factory stops before it writes anything.
 - dbt compares unit test rows on Postgres as text, so `25.5` and `25.50` differ. The builder is told so. Recorded or hand-written unit tests may need quotes: `amount: '25.50'`.
+
+### Work on a sample
+
+With large raw tables, add `sample` to the `engine` block and run `uv run factory sample`. It copies some rows into a schema of the factory's own, `<schema_prefix>__<project>__sample__raw`. Your dbt project does not change.
+
+- **Rows that belong together.** The factory starts at one main table, takes `rows` of its rows and everything that belongs to them, then adds what those rows refer to. It learns the links from foreign keys and `relationships` tests. It prints the links it found, and you can add others under `links`.
+- **Personal data is masked in the database.** Columns are found by the names and values in `personal_data`. A value always gets the same mask within one sample, so joins hold. A name in a column called `notes` is not recognised, so list such columns under `mask`.
+- **Every round builds on the sample.** When all checks pass, the changed models and everything that depends on them are built once on all raw data, with the models they need. The checks run again there, and the review shows both results.
+- **Some runs use all data from the start:** incidents, and tickets whose checks already pass on the sample.
+
+Models must read raw tables through `source()`. Run `factory sample` again when raw tables change; a run stops if their columns no longer match. `watch`, `check` and shipping always use all data.
 
 ## Use Amazon Athena
 

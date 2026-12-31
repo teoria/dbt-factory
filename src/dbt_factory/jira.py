@@ -5,7 +5,7 @@ import shutil
 import yaml
 
 from . import agent
-from .engines import engine
+from .engines import engine, using_sample
 from .gates import models, query, table_list
 from .util import Stop, dbt, git, policy, project, state_dir
 
@@ -37,6 +37,7 @@ def find_id(text):
     raise Stop("The first line has no issue key such as DATA-104. Add one with --id DATA-104.")
 
 
+@using_sample(True)
 def convert(text, ticket_id=None, agent_name="claude", record=False):
     """Write factory/tickets/<id>.yml from the text of a Jira issue. It is always a draft."""
     if not text.strip():
@@ -121,4 +122,6 @@ def try_check(sql, out):
         _, rows = query(out, sql, 1)
     except engine().Error as e:
         return f"cannot run yet, which is normal if this ticket adds what is missing. {str(e).splitlines()[0]}"
+    if not rows and engine().sampled:
+        return "passes on the sample, which may not hold the rows this is about. The run will look at all data"
     return "fails today, as it should" if rows else "ALREADY PASSES, so it proves nothing unless it guards against a side effect"
