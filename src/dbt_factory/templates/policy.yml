@@ -6,7 +6,7 @@ session_budget_usd: 1.50      # spending cap for each plan, build or test sessio
 
 raw_data: raw_data            # folder of CSV files, loaded as raw.<file name>
 
-# DuckDB is the default. To use Athena, install dbt-factory[athena] and fill this in.
+# DuckDB is the default. Agents can read this file, so keep secrets out. To use Athena, install dbt-factory[athena] and fill this in.
 # engine:
 #   type: athena
 #   aws_profile: my-profile          # leave out to use the default AWS credentials
@@ -14,7 +14,18 @@ raw_data: raw_data            # folder of CSV files, loaded as raw.<file name>
 #   workgroup: primary
 #   s3_dir: s3://my-bucket/dbt-factory   # results, sample data and tables are written under here
 #   raw_schema: factory_raw          # what tickets call raw.*, and what your dbt sources must point to
-#   schema_prefix: factory           # builds go to factory_<ticket>_..., and are removed after the run
+#   schema_prefix: factory           # builds go to factory__<project>__run_<ticket>__..., and are removed after the run
+#
+# Or Postgres, with dbt-factory[postgres]. The password comes from FACTORY_DB_PASSWORD or ~/.pgpass, never from here.
+# engine:
+#   type: postgres
+#   host: localhost
+#   port: 5432
+#   database: shop
+#   user: dbt_factory                # a role that can read the raw schemas and nothing else. FACTORY_DB_USER wins over this
+#   sslmode: require                 # leave out for a server on your own machine
+#   sources: {raw: raw_shop, crm: raw_crm}   # name in tickets: schema in the warehouse. With one, `raw_schema: raw_shop` is enough
+#   schema_prefix: factory
 
 allowed_paths:
   - models/**/*.sql

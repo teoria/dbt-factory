@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import agent
 from .engines import engine
-from .util import clean_env, dbt, dbt_results, manifest, project
+from .util import Stop, built, clean_env, dbt, dbt_results, manifest, project
 
 
 class NeedsHuman(Exception):
@@ -121,6 +121,13 @@ def incident_build(ctx):
     return True, f"{name} now passes" + (f". Still failing, as before: {', '.join(still)}" if still else "")
 
 
+def check_base(out):
+    """The project as it is must fit the rules for SQL in a shared warehouse, or no change to it could pass."""
+    if engine().guards and (problems := engine().unsafe(out, m := manifest(out), m)):
+        raise Stop("The project has SQL that the factory cannot allow or check, before any change. A raw schema that is missing "
+                   "goes under engine.sources in factory/policy.yml.\n" + "\n".join(problems[:10]))
+
+
 def build(ctx):
     db = engine()
     if db.guards:
@@ -145,7 +152,7 @@ def build(ctx):
     # The ticket checks trust the raw tables, so make sure the build left them alone.
     after = db.raw_state(ctx.new)
     if changed := [t for t in raw if raw[t] != after.get(t)]:
-        return False, f"The build modified raw.{changed[0]}"
+        return False, f"The build modified {changed[0]}"
     return True, detail
 
 
@@ -186,6 +193,11 @@ def coverage(ctx):
     return not problems, "\n".join(problems) or "Changed models are described and tested"
 
 
+# Column types that cannot hold an email. Every other type is searched, so one with a new name is never skipped.
+NO_TEXT = re.compile(r"(u?(tiny|small|medium|big|huge)?int(eger)?\d*|decimal|numeric|bignumeric|double|float\d*|real|bool(ean)?|date"
+                     r"|datetime|time|timestamp\w*|interval|uuid|bytea|blob|binary)([ (][^\[<{]*)?", re.I)
+
+
 def personal_data(ctx):
     """Look at the built tables, not the code: a renamed email column is still an email column."""
     rule, problems = ctx.policy["personal_data"], []
@@ -193,14 +205,15 @@ def personal_data(ctx):
     exempt = {(n["schema"], n["alias"]) for n in models(ctx.new).values()
               if n["schema"] == rule["allowed_schema"] and n["original_file_path"].startswith(rule["allowed_folder"])}
     for schema, table, col, dtype in engine().columns(ctx.new):
-        if schema == "raw" or (schema, table) in exempt:
+        if schema in engine().sources or (schema, table) in exempt:
             continue
         if re.search(rule["column_names"], col, re.I):
             problems.append(f"{schema}.{table}.{col}: the column name looks like personal data")
-        elif dtype.lower().startswith(("varchar", "string", "char")):
+        elif not NO_TEXT.fullmatch(dtype):
             pattern = rule["value_pattern"].replace("'", "''")
-            match = engine().matches(f'"{col}"', pattern)
-            if query(ctx.new, f'select 1 from "{schema}"."{table}" where {match} limit 1')[1]:
+            q = engine().quote
+            match = engine().matches(engine().as_text(q(col), dtype), pattern)
+            if query(ctx.new, f"select 1 from {q(schema)}.{q(table)} where {match} limit 1")[1]:
                 problems.append(f"{schema}.{table}.{col}: the values look like personal data")
     return not problems, "\n".join(problems) or "None found outside staging"
 
@@ -228,11 +241,15 @@ def acceptance(ctx):
 def table(out, node):
     """A model's columns and rows, or None if it has no table, for example because it failed to build."""
     try:
-        return query(out, f'select * from "{node["schema"]}"."{node["alias"]}"')
+        q = engine().quote
+        return query(out, f"select * from {q(node['schema'])}.{q(node['alias'])}")
     except engine().Error as e:
-        if engine().absent(e):
-            return None
-        raise
+        if not engine().absent(e):
+            raise
+        if built(out).get(node["unique_id"]) == "success":
+            # Without this, a table looked up under the wrong name would count as "nothing changed".
+            raise Stop(f"dbt built {node['name']}, but the factory cannot find it, so the change cannot be judged.\n{e}")
+        return None
 
 
 def data_diff(base_out, new_out):

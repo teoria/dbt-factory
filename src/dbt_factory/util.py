@@ -75,6 +75,15 @@ def clean_env():
 def dbt(command, folder: Path, out: Path, *options):
     """Run dbt on the tables that belong to this folder."""
     from .engines import engine
+    if command == "build" and engine().guards:
+        # Look before the first write: a project can choose its own schema names, and those may be real ones.
+        ok, log = dbt("parse", folder, out)
+        if not ok:
+            return ok, log
+        if problems := engine().misplaced(out, manifest(out)):
+            raise Stop("Nothing was built, because dbt would write outside the factory's schemas. If the project has its own "
+                       "generate_schema_name, let it start names with target.schema when target.name is 'factory'.\n"
+                       + "\n".join(problems[:10]))
     out.mkdir(parents=True, exist_ok=True)
     (out / "profiles.yml").write_text(
         yaml.safe_dump({project().profile: {"target": "factory", "outputs": {"factory": engine().profile(out)}}}))
@@ -84,11 +93,20 @@ def dbt(command, folder: Path, out: Path, *options):
             [str(Path(sys.executable).parent / "dbt"), "--no-use-colors", command,
              "--project-dir", str(folder), "--profiles-dir", str(out),
              "--target-path", str(out / "target"), "--log-path", str(out / "logs"), *options],
-            env=clean_env(), capture_output=True, text=True, timeout=limit)
+            env=clean_env() | engine().env(), capture_output=True, text=True, timeout=limit)
     except subprocess.TimeoutExpired:
         raise Stop(f"dbt {command} took longer than {limit} seconds and was stopped. "
                    "Raise dbt_timeout_seconds in factory/policy.yml if it needs more.")
+    if command == "build":
+        done = {r["unique_id"]: r["status"] for r in dbt_results(out) or []}
+        (out / "built.json").write_text(json.dumps(done))
     return p.returncode == 0, p.stdout + p.stderr
+
+
+def built(out: Path):
+    """How each node ended in the last build in this folder."""
+    f = out / "built.json"
+    return json.loads(f.read_text()) if f.exists() else {}
 
 
 def manifest(out: Path):
