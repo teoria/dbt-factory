@@ -73,17 +73,21 @@ def convert(text, ticket_id=None, agent_name="claude", record=False):
         remove(tree)
         engine().clean(out)
 
-    questions = list(draft["questions"])
+    questions = [question(q) for q in draft["questions"]]
     for name in draft["may_change"]:
         if name not in known:
-            questions.append(f"The draft listed {name} under may_change, but there is no such model. Which one is it?")
+            questions.append(question(f"The draft listed {name} under may_change, but there is no such model. Which one is it?"))
     ticket = {"id": ticket_id, "title": " ".join(draft["title"].split()), "type": draft["type"], "status": "draft",
               "problem": tidy(draft["problem"]), "may_change": [n for n in draft["may_change"] if n in known],
               "done_when": [{"text": " ".join(c["text"].split()), "sql": tidy(c["sql"])} for c in draft["done_when"]]}
+    if questions:
+        ticket["questions"] = questions
 
     notes = ["Drafted from Jira text. Read it all, above all the SQL, then set status to ready.", ""]
     if questions:
-        notes += ["Jira does not answer these. Settle them before you run the ticket:", *bullets(questions), ""]
+        notes += ["Jira does not answer these. Write each answer under questions, at the end of this file. The checks follow",
+                  "the first of the possible answers, so another answer may need another check:",
+                  *bullets(q["question"] for q in questions), ""]
     notes += ["The checks, tried on today's data (a check should fail until the work is done):",
               *bullets(tried or ["There are none. Add at least one under done_when."])]
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -92,6 +96,14 @@ def convert(text, ticket_id=None, agent_name="claude", record=False):
     print("\n".join(["", *notes, "", f"New draft ticket: {path.relative_to(project().root)}  (cost ${team.cost:.2f})"]),
           flush=True)
     return ticket
+
+
+def question(q):
+    """A question with its possible answers, and an empty place for the real one."""
+    # Older recordings hold plain text.
+    q = {"question": q, "answers": []} if isinstance(q, str) else q
+    return {"question": " ".join(q["question"].split()),
+            "answers": [{k: " ".join(a[k].split()) for k in ("answer", "changes")} for a in q["answers"]], "answer": ""}
 
 
 def bullets(items):
