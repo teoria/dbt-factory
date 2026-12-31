@@ -3,6 +3,7 @@ import json
 import re
 import shutil
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -33,9 +34,27 @@ def load_ticket(ticket_id):
                    "If the data itself is wrong, fix it at its source instead.")
     if t.get("id") != ticket_id or not t.get("problem") or not (t.get("done_when") or t.get("fixes")):
         raise Stop(f"{ticket_id} needs a matching id, a problem, and at least one done_when check.")
+    if settled := answers(ticket_id, t.get("questions") or []):
+        t["problem"] = f"{t['problem'].rstrip()}\n\nSettled by a person:\n{settled}"
     t["done_when"] = t.get("done_when") or []
     t["may_change"] = t.get("may_change") or []
     return t
+
+
+def answers(ticket_id, questions):
+    """What a person answered, for the agents. The answers that were only possible are left out."""
+    settled = []
+    for q in questions:
+        q = q if isinstance(q, dict) else {"question": q}
+        answer = q.get("answer")
+        if isinstance(answer, bool):  # YAML reads a bare yes or no this way
+            answer = "yes" if answer else "no"
+        answer = "" if answer is None else " ".join(str(answer).split())
+        if not answer or not q.get("question"):
+            raise Stop(f"{ticket_id} has a question without an answer: {q.get('question')}\n"
+                       "Write it under answer, or delete the question if it no longer matters.")
+        settled.append(f"{q['question']} {answer}")
+    return agent.bullets(settled) if settled else ""
 
 
 def run_dir(ticket_id):
@@ -51,7 +70,19 @@ def load_run(ticket_id):
 
 def save_run(run):
     run_dir(run["id"]).mkdir(parents=True, exist_ok=True)
-    (run_dir(run["id"]) / "run.json").write_text(json.dumps(run, indent=2))
+    # Swapped in whole, because an app may be reading it while the run goes on.
+    f = run_dir(run["id"]) / "run.json"
+    draft = f.with_suffix(".tmp")
+    draft.write_text(json.dumps(run, indent=2))
+    draft.replace(f)
+
+
+def step(run, name, **more):
+    """Save what the run is doing now: prepare, plan, build, test (the checks) or verify (the independent test)."""
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    run.setdefault("started_at", now)
+    run["step"] = {"name": name, **more, "started_at": now}
+    save_run(run)
 
 
 def check_committed():
@@ -81,7 +112,7 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
             raise Stop("The project's dbt packages are not installed. Run `uv run dbt deps` first.")
         # A copy, so an agent can never reach the installed ones.
         shutil.copytree(installed, work / project().packages, dirs_exist_ok=True)
-    save_run(state)
+    step(state, "prepare")
 
     usual = project().root / rules["raw_data"]
     raw = project().root / (ticket.get("raw_data") or rules["raw_data"])
@@ -115,6 +146,7 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
     base_tree = snapshot(work)
     team = agent.Team(ticket_id, work, agent_name, record, rules["session_budget_usd"])
     say("  plan")
+    step(state, "plan")
     plan = state["plan"] = team.ask("plan", agent.plan_prompt(ticket))
     state["cost_usd"] = round(team.cost, 4)
     save_run(state)
@@ -124,6 +156,7 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
     feedback, probes = None, []
     for n in range(1, rules["max_rounds"] + 1):
         say(f"  round {n}: build")
+        step(state, "build", round=n)
         result = team.ask("build", agent.build_prompt(ticket, plan, feedback))
         after = snapshot(work)
         this = {"n": n, **result, "gates": []}
@@ -144,6 +177,7 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
             engine().prepare(ctx.new / "usual", usual)
         feedback = None
         for name, gate in gates.GATES + ([("All data", gates.full_data)] if engine().sampled else []):
+            step(state, "verify" if gate is gates.independent_test else "test", round=n, check=name)
             try:
                 passed, detail = gate(ctx)
             except gates.NeedsHuman as e:
@@ -164,7 +198,8 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True):
     if project().has_packages:
         git("rm", "-rq", "--cached", "--ignore-unmatch", project().packages, cwd=work)
     git(*BOT, "commit", "--no-verify", "-m", f"{ticket_id}: {ticket['title']}", cwd=work)
-    state.update(commit=git("rev-parse", "HEAD", cwd=work), diff=ctx.diff, reasons=gates.approval_reasons(ctx))
+    state.update(commit=git("rev-parse", "HEAD", cwd=work), diff=ctx.diff, new_models=ctx.new_models,
+                 reasons=gates.approval_reasons(ctx))
     if state["reasons"]:
         return finish(state, "awaiting_approval", "; ".join(state["reasons"]))
     finish(state, "ready", "Low risk: only adds new things")
@@ -218,7 +253,9 @@ def run(ticket_id, *args, **kwargs):
 
 
 def finish(state, status, note):
-    state.update(status=status, note=note, usage=engine().usage())
+    state.pop("step", None)
+    state.update(status=status, note=note, usage=engine().usage(),
+                 finished_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
     save_run(state)
     write_review(state)
     say(f"  -> {status}: {note}")
