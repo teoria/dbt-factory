@@ -8,7 +8,7 @@ dbt-factory is a command you install in a dbt project. It is a small ASDLC (agen
 - **Agents don't grade their own work.** Every change is built and checked by code, then a second agent tries to break it.
 - **Changes to existing numbers wait for a person.** You get one page with the plan, the checks, the rows that changed and the diff.
 
-> **Early version.** It works with DuckDB and raw data in CSV files. Support for [Postgres](#use-postgres), [BigQuery](#use-bigquery) and [Amazon Athena](#use-amazon-athena) is experimental. It does not connect to Snowflake or your existing dbt profile yet.
+> **Early version.** It works with DuckDB and raw data in CSV files. Support for [Postgres](#use-postgres), [BigQuery](#use-bigquery), [Snowflake](#use-snowflake) and [Amazon Athena](#use-amazon-athena) is experimental. It does not use your existing dbt profile yet.
 
 ## See it work
 
@@ -264,6 +264,37 @@ Tickets still say `raw.orders` and `main_marts.fct_orders`. Each build has its o
 - `amount / 100` is a float in BigQuery. For money, use `numeric '100'` or cast the result to `numeric`.
 - `factory sample` works only with Postgres so far. Every round reads the full raw tables.
 - `uv run factory load-raw` copies the sample CSV files to the raw dataset. For that, the account must also be allowed to write there.
+
+## Use Snowflake
+
+Experimental, and **not yet tried on Snowflake's own service**. The tests use an open source stand-in, [fakesnow](https://github.com/tekumara/fakesnow). It shows that the SQL runs, not that sign-in, roles, cost and time limits work. Start with a database that holds nothing important, and please report what you find.
+
+Run `uv add 'dbt-factory[snowflake]'`, then:
+
+1. Give the factory its own role, user and small warehouse:
+
+   ```sql
+   create role dbt_factory;
+   create warehouse dbt_factory warehouse_size = xsmall auto_suspend = 60 initially_suspended = true;
+   grant usage on warehouse dbt_factory to role dbt_factory;
+   grant usage, create schema on database shop to role dbt_factory;
+   grant usage on schema shop.raw_shop to role dbt_factory;
+   grant select on all tables in schema shop.raw_shop to role dbt_factory;
+   create user dbt_factory type = service default_role = dbt_factory default_secondary_roles = ()
+     rsa_public_key = '...' statement_timeout_in_seconds = 600;
+   grant role dbt_factory to user dbt_factory;
+   ```
+
+2. Add the `engine` block to `factory/policy.yml`. The template shows every setting. The schemas under `sources` must be the ones your dbt sources point to, in the same database.
+3. Set `private_key_path` to a key outside the project, with its passphrase in `FACTORY_DB_KEY_PASSPHRASE`. A password or access token goes in `FACTORY_DB_PASSWORD`. Set `dialect = snowflake` in `.sqlfluff`.
+4. Run `uv run factory check`. It signs in, looks for the raw tables, builds the project once in schemas of its own and removes them.
+
+Tickets still say `raw.orders` and `main_marts.fct_orders`, in small letters. Each build has its own schemas, and shipping builds `<schema_prefix>__<project>__prod_*`.
+
+- **Cost.** Snowflake bills the time that the warehouse is awake. The factory cannot limit that, so give the warehouse a resource monitor. `factory ask` shows how much data a query would read, not its price.
+- **Time.** The factory's own queries stop after `dbt_timeout_seconds`. dbt has no such setting for Snowflake, so `statement_timeout_in_seconds` on the user stops the queries of dbt.
+- **Fences.** The factory reads the compiled SQL first and refuses tables outside the build, stages, `identifier()`, account views and AI functions. The role is the fence that matters most. The factory refuses roles such as `SYSADMIN`, and a user that works with all its roles at once (`default_secondary_roles`).
+- `factory sample` works only with Postgres so far. Every round reads the full raw tables.
 
 ## Use Amazon Athena
 

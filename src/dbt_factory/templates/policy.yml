@@ -43,6 +43,20 @@ raw_data: raw_data            # folder of CSV files, loaded as raw.<file name>
 #   max_gb_per_query: 100            # a query that reads more is stopped before it starts, and costs nothing
 #   impersonate_service_account: dbt-factory@my-project-123.iam.gserviceaccount.com   # leave out to use your sign-in as it is
 #   threads: 4
+#
+# Or Snowflake, with dbt-factory[snowflake]. Passwords and passphrases come from the environment, see the README.
+# engine:
+#   type: snowflake
+#   account: myorg-myaccount
+#   user: dbt_factory                # FACTORY_DB_USER wins over this
+#   role: dbt_factory                # a role that can read the raw schemas and create its own, and nothing else
+#   warehouse: dbt_factory
+#   database: shop
+#   sources: {raw: raw_shop, crm: raw_crm}   # name in tickets: schema in that database. With one, `raw_schema: raw_shop` is enough
+#   schema_prefix: factory
+#   private_key_path: ~/.ssh/dbt_factory.p8   # outside the project. Leave out to use FACTORY_DB_PASSWORD
+#   authenticator: externalbrowser   # only for another way to sign in
+#   threads: 4
 
 allowed_paths:
   - models/**/*.sql

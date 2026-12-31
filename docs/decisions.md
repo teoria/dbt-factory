@@ -38,3 +38,12 @@ Nobody here uses BigQuery yet, so it was built against [bigquery-emulator](https
 - **Only table names change in a query, inside its own text.** sqlglot reads the SQL, but writes `numeric(10, 2)` back as `numeric`. That no longer rounds, so a check could give another answer.
 - **Google's tools do the sign-in.** The factory never asks for a key, and agents never see one.
 - **100 GB per query unless you say otherwise.** Large enough for most models, small enough that a mistake costs little.
+
+### Snowflake
+
+Nobody here uses Snowflake yet either, so it was built against [fakesnow](https://github.com/tekumara/fakesnow), an open source stand-in. `tests/snowflake_stand_in.py` lists what that one lacks, and fills it in.
+
+- **Not proven on the real service:** sign-in with a key or a token, the grants in the README, the check for secondary roles, the estimate from `explain`, how changes to raw tables are noticed, and the time limit.
+- **The role is the limit, so it must be a small one.** Snowflake has no read-only session. By default a user works with all roles it has, which would make the chosen role no limit at all, so the factory refuses that.
+- **Names are written in small letters, as people and dbt write them.** Snowflake stores them in capitals. A name that really has small letters keeps its quotes, so `"raw"` cannot pass for `RAW`.
+- **Keys are recommended over passwords.** Snowflake no longer lets users for services sign in with a password, and a key can stay outside the project.
