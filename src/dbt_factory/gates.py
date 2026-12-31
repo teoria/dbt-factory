@@ -1,8 +1,10 @@
 """Automated checks. Each returns (passed, detail). The first failure goes back to the agent."""
+import math
 import re
 import subprocess
 import sys
 from collections import Counter
+from decimal import Decimal
 from pathlib import Path
 
 from . import agent
@@ -252,7 +254,75 @@ def table(out, node):
         return None
 
 
-def data_diff(base_out, new_out):
+def number(v):
+    return isinstance(v, (int, float, Decimal)) and not isinstance(v, bool)
+
+
+def plain(v):
+    """A value that JSON can hold. Long text is cut."""
+    if v is None or isinstance(v, (bool, int)):
+        return v
+    if isinstance(v, (float, Decimal)):
+        return float(v) if math.isfinite(v) else str(v)
+    return text if len(text := str(v)) <= SHOWN["text"] else text[:SHOWN["text"]] + "..."
+
+
+SHOWN = {"rows": 5, "columns": 12, "text": 80}
+
+
+def unique_columns(out, node):
+    return [n["column_name"] for n in manifest(out)["nodes"].values()
+            if n.get("attached_node") == node["unique_id"] and (n.get("test_metadata") or {}).get("name") == "unique"
+            and n.get("column_name")]
+
+
+def evidence(before, after, keys, schema, rule):
+    """Totals and a few changed rows, for a person to look at. Columns that may hold personal data are left out."""
+    (ocols, orows), (ncols, nrows) = before, after
+    found, hidden, seen = {}, [], {}
+    for c in (c for c in ocols if c in ncols):
+        i, j = ocols.index(c), ncols.index(c)
+        old, new = [r[i] for r in orows], [r[j] for r in nrows]
+        if re.search(rule["column_names"], c, re.I) or any(
+                re.search(rule["value_pattern"], str(v), re.I) for v in (*old, *new) if v is not None and not number(v)):
+            hidden.append(c)
+            continue
+        seen[c] = (i, j)
+        numbers = [v for v in (*old, *new) if v is not None]
+        # Adding up ids says nothing.
+        if numbers and all(number(v) and math.isfinite(v) for v in numbers) and not re.search(r"(^|_)(id|key)$", c, re.I):
+            was, now = (math.fsum(v for v in side if v is not None) for side in (old, new))
+            found[c] = {"before": was, "after": now}
+    result = {"totals": found, "hidden_columns": hidden}
+
+    def unique(rows, i):
+        values = [r[i] for r in rows]
+        return None not in values and len(set(values)) == len(values)
+
+    # Rows can only be paired by a column that dbt tests as unique and that is unique here.
+    # Staging is where personal data may live, so none of its rows are shown.
+    if schema == rule["allowed_schema"]:
+        return result
+    key = next((k for k in keys if k in seen and unique(orows, seen[k][0]) and unique(nrows, seen[k][1])), None)
+    if not key:
+        return result
+    was, now = {r[seen[key][0]]: r for r in orows}, {r[seen[key][1]]: r for r in nrows}
+
+    def show(row, side, cols):
+        return {c: plain(row[seen[c][side]]) for c in cols[:SHOWN["columns"]]}
+
+    changed, gone, new = [], [], []
+    for k in sorted({*was, *now}, key=lambda k: (type(k).__name__, k)):
+        if k not in now:
+            gone.append({"key": plain(k), "before": show(was[k], 0, list(seen)), "after": None})
+        elif k not in was:
+            new.append({"key": plain(k), "before": None, "after": show(now[k], 1, list(seen))})
+        elif cols := [c for c, (i, j) in seen.items() if was[k][i] != now[k][j]]:
+            changed.append({"key": plain(k), "before": show(was[k], 0, cols), "after": show(now[k], 1, cols)})
+    return result | {"key": key, "rows": [*changed, *gone, *new][:SHOWN["rows"]]}
+
+
+def data_diff(base_out, new_out, rule):
     """Compare every existing model before and after. Small sample data, so rows are compared in memory."""
     old, new, diff = models(base_out), models(new_out), []
     for name, node in old.items():
@@ -275,18 +345,36 @@ def data_diff(base_out, new_out):
         if before is None:
             d["not_built_before"] = True
         if before is None or d["rows_changed"] or d["columns_added"] or d["columns_removed"]:
+            if before is not None and after is not None:
+                keys = [*unique_columns(new_out, new[name]), *unique_columns(base_out, node)]
+                d |= evidence(before, after, keys, node["schema"], rule)
             diff.append(d)
     return diff
 
 
+def new_models(base_out, new_out, rule):
+    """Models that did not exist before, described like the ones in data_diff."""
+    old, found = models(base_out), []
+    for name, node in models(new_out).items():
+        if name in old or (built := table(new_out, node)) is None:
+            continue
+        cols, rows = built
+        found.append({"model": name, "rows_before": 0, "rows_after": len(rows), "rows_changed": len(rows),
+                      "columns_added": cols, "columns_removed": [],
+                      **evidence((cols, []), built, unique_columns(new_out, node), node["schema"], rule)})
+    return found
+
+
 def blast_radius(ctx):
     """Existing models may only change if the ticket says so."""
-    ctx.diff = data_diff(ctx.base, ctx.new)
+    rule = ctx.policy["personal_data"]
+    ctx.diff = data_diff(ctx.base, ctx.new, rule)
     if ctx.usual_base:
         ctx.diff = ([{**d, "data": "new raw data"} for d in ctx.diff]
-                    + [{**d, "data": "usual raw data"} for d in data_diff(ctx.usual_base, ctx.new / "usual")])
+                    + [{**d, "data": "usual raw data"} for d in data_diff(ctx.usual_base, ctx.new / "usual", rule)])
     surprise = dict.fromkeys(d["model"] for d in ctx.diff
                              if d["model"] not in ctx.ticket["may_change"] and not d.get("not_built_before"))
+    ctx.new_models = new_models(ctx.base, ctx.new, rule)
     if surprise:
         return False, f"These models changed but the ticket does not list them: {', '.join(surprise)}"
     return True, f"{len({d['model'] for d in ctx.diff})} existing models changed, all expected" if ctx.diff else "No existing model changed"
