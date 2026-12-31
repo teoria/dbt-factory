@@ -2,8 +2,11 @@
 
 Airflow has its own Python here, as it should on a worker. FACTORY_BIN is the `factory` command from the project's.
 """
+import base64
+import http.cookiejar
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -12,13 +15,15 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
 
-pytest.importorskip("airflow")
+airflow = pytest.importorskip("airflow")
+AIRFLOW_2 = airflow.__version__.startswith("2.")
 
 HERE, REPO = Path(__file__).resolve().parent, Path(__file__).resolve().parents[2]
 FACTORY = os.environ.get("FACTORY_BIN", str(REPO / ".venv/bin/factory"))
@@ -72,12 +77,17 @@ class World:
                "AIRFLOW__LOGGING__WORKER_LOG_SERVER_PORT": str(free_port()),
                "AIRFLOW__LOGGING__TRIGGER_LOG_SERVER_PORT": str(free_port()),
                "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+        if AIRFLOW_2:
+            # Airflow 2 runs one task at a time on its own SQLite, which would hide what this checks.
+            env |= {"AIRFLOW__DATABASE__SQL_ALCHEMY_CONN": os.environ["AIRFLOW_TEST_DB"], "AIRFLOW__CORE__EXECUTOR": "LocalExecutor",
+                    "AIRFLOW__WEBSERVER__WEB_SERVER_PORT": str(port), "AIRFLOW__WEBSERVER__BASE_URL": self.url,
+                    "AIRFLOW__API__AUTH_BACKENDS": "airflow.api.auth.backend.basic_auth"}
         self.airflow = subprocess.Popen([sys.executable, "-m", "airflow", "standalone"], env=env, start_new_session=True,
                                         stdout=(tmp / "airflow.log").open("w"), stderr=subprocess.STDOUT)
         self.token = None
 
     def ready(self):
-        wait(lambda: len(self.api("GET", "/dags")["dags"]) == 5, 60, "Airflow to start")
+        wait(lambda: len(self.api("GET", "/dags")["dags"]) == 5, 90, "Airflow to start")
 
     def write_dags(self):
         source = (REPO / "src/dbt_factory/templates/airflow_dag.py").read_text()
@@ -104,16 +114,24 @@ class World:
 
     def api(self, method, path, body=None):
         try:
+            if AIRFLOW_2:
+                login = base64.b64encode(f"admin:{self.password()}".encode()).decode()
+                return request(method, f"{self.url}/api/v1{path}", body, f"Basic {login}")
             if not self.token:
                 self.token = request("GET", f"{self.url}/auth/token")["access_token"]
-            return request(method, f"{self.url}/api/v2{path}", body, self.token)
-        except (urllib.error.URLError, ConnectionError) as e:
-            if isinstance(e, urllib.error.HTTPError) and e.code < 500:
+            return request(method, f"{self.url}/api/v2{path}", body, f"Bearer {self.token}")
+        except OSError as e:  # also while Airflow 2 has not made its user yet
+            if isinstance(e, urllib.error.HTTPError) and e.code < 500 and e.code != 401:
                 raise AssertionError(f"{method} {path}: {e.code} {e.read().decode()}")
             return {"dags": []}
 
+    def password(self):
+        """Airflow 2 makes one up for its admin user."""
+        return (self.tmp / "airflow/standalone_admin_password.txt").read_text().strip()
+
     def start(self, dag, ticket, **conf):
-        return self.api("POST", f"/dags/{dag}/dagRuns", {"logical_date": None, "conf": {"ticket": ticket, **conf}})["dag_run_id"]
+        body = {"conf": {"ticket": ticket, **conf}, **({} if AIRFLOW_2 else {"logical_date": None})}
+        return self.api("POST", f"/dags/{dag}/dagRuns", body)["dag_run_id"]
 
     def tasks(self, dag, run):
         return {t["task_id"]: t for t in self.api("GET", f"/dags/{dag}/dagRuns/{run}/taskInstances")["task_instances"]}
@@ -127,6 +145,8 @@ class World:
     def logs(self, dag, run):
         lines = [line for f in sorted((self.tmp / "airflow/logs").glob(f"dag_id={dag}/run_id={run}/**/*.log"))
                  for line in f.read_text().splitlines() if line]
+        if AIRFLOW_2:
+            return "\n".join(lines)
         return "\n".join(f"{(j := json.loads(line))['event']} {[e['exc_value'] for e in j.get('error_detail') or []] or ''}" for line in lines)
 
     def branches(self):
@@ -139,8 +159,8 @@ def free_port():
         return s.getsockname()[1]
 
 
-def request(method, url, body=None, token=None):
-    headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {token}"} if token else {})}
+def request(method, url, body=None, login=None):
+    headers = {"Content-Type": "application/json", **({"Authorization": login} if login else {})}
     r = urllib.request.Request(url, method=method, headers=headers, data=json.dumps(body).encode() if body is not None else None)
     with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(r, timeout=30) as answer:
         return json.load(answer)
@@ -221,6 +241,26 @@ def test_the_budget_ends_a_run_without_a_retry(world):
     assert not world.pulls
 
 
+@pytest.mark.skipif(not AIRFLOW_2, reason="Airflow 3 can wait for the answer")
+def test_a_question_ends_the_run_and_links_to_the_next(world):
+    run = world.start("normal", "DATA-103", replay=True, decision="First answer & more")
+    state, tasks = world.finish("normal", run)
+    assert state == "failed" and tasks["ask"] == "failed" and tasks["open_pull_request"] == "skipped", world.logs("normal", run)
+    log = world.logs("normal", run)
+    assert "DATA-103 needs your decision" in log and "personal data" in log
+    link = urllib.parse.urlparse(re.search(r"http://\S+/dags/normal/trigger\?\S+", log).group(0))
+    assert dict(urllib.parse.parse_qsl(link.query)) == {"ticket": "DATA-103", "decision": "First answer & more", "replay": "true"}
+    # What the link promises: Airflow's own form, already filled in.
+    user = http.cookiejar.CookieJar()
+    web = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(user))
+    login = web.open(f"{world.url}/login/").read().decode()
+    csrf = re.search(r'name="csrf_token"[^>]*value="([^"]+)"', login).group(1)
+    web.open(f"{world.url}/login/", urllib.parse.urlencode({"username": "admin", "password": world.password(), "csrf_token": csrf}).encode())
+    form = web.open(link.geturl()).read().decode()
+    assert re.search(r'value="DATA-103"', form) and "First answer &amp; more" in form
+
+
+@pytest.mark.skipif(AIRFLOW_2, reason="Airflow 2 cannot wait for an answer")
 def test_a_question_waits_for_a_person(world):
     run = world.start("normal", "DATA-103", replay=True)
     question = wait(lambda: next(iter(world.api("GET", f"/dags/normal/dagRuns/{run}/hitlDetails")["hitl_details"]), None), 120, "a question")
@@ -252,5 +292,8 @@ def test_stopping_the_task_stops_the_spending(world):
     run = world.start("slow", "DATA-102")
     wait(lambda: world.sessions("slow"), 120, "Claude to start")
     pid = world.sessions("slow")[0]["pid"]
-    world.api("PATCH", f"/dags/slow/dagRuns/{run}/taskInstances/work", {"new_state": "failed"})
+    if AIRFLOW_2:
+        world.api("PATCH", f"/dags/slow/dagRuns/{run}/taskInstances/work", {"dry_run": False, "new_state": "failed"})
+    else:
+        world.api("PATCH", f"/dags/slow/dagRuns/{run}/taskInstances/work", {"new_state": "failed"})
     wait(lambda: not Path(f"/proc/{pid}").exists(), 40, "Claude to stop")

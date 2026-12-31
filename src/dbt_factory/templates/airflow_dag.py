@@ -3,8 +3,10 @@
     check -> work -> open_pull_request
                   -> ask -> answer -> run_again     (when the ticket needs a person)
 
-Put this file in your Airflow DAGs folder and set your projects at the bottom. It needs Airflow 3.1 or newer and
-nothing else in Airflow's own Python: dbt-factory runs from its own environment on the worker.
+Airflow 2 cannot wait for an answer. There `ask` ends the run and links to a new one, where you fill in `decision`.
+
+Put this file in your Airflow DAGs folder and set your projects at the bottom. It needs Airflow 2.8 or newer (3.1 or
+newer for Airflow 3) and nothing else in Airflow's own Python: dbt-factory runs from its own environment on the worker.
 """
 import base64
 import hashlib
@@ -17,18 +19,29 @@ import signal
 import subprocess
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import timedelta
 from pathlib import Path
 
-from airflow.providers.standard.operators.hitl import HITLOperator
-from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOperator
-from airflow.sdk import DAG, BaseHook, BaseOperator, ObjectStoragePath, Param, task
+from airflow import __version__ as airflow_version
 
-try:
-    from airflow.sdk.exceptions import AirflowFailException
-except ImportError:  # before Airflow 3.2
+AIRFLOW_2 = airflow_version.startswith("2.")
+if AIRFLOW_2:
+    from airflow.configuration import conf
+    from airflow.decorators import task
     from airflow.exceptions import AirflowFailException
+    from airflow.hooks.base import BaseHook
+    from airflow.io.path import ObjectStoragePath
+    from airflow.models import DAG, BaseOperator, Param
+else:
+    from airflow.providers.standard.operators.hitl import HITLOperator
+    from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOperator
+    from airflow.sdk import DAG, BaseHook, BaseOperator, ObjectStoragePath, Param, task
+    try:
+        from airflow.sdk.exceptions import AirflowFailException
+    except ImportError:  # before Airflow 3.2
+        from airflow.exceptions import AirflowFailException
 
 ANSWER, STOP = "Run again with my answer", "Stop here"
 
@@ -214,7 +227,7 @@ def factory_dag(dag_id, repo, *, base="main", project_dir=".", factory="/opt/dbt
                     it must be shared, such as s3://aws_conn@bucket/folder. Old ones may be deleted
     max_usd         spending cap for one run of a ticket, over all its tries
     at_once         how many tickets may be worked on at the same time
-    days_to_answer  how long a question waits for a person
+    days_to_answer  how long a question waits for a person (Airflow 3)
     notifiers       Airflow notifiers to call when a question is waiting
     env             more environment variables for the factory, such as FACTORY_MODEL
     """
@@ -265,33 +278,55 @@ def factory_dag(dag_id, repo, *, base="main", project_dir=".", factory="/opt/dbt
                 "body": body.replace("@", "@\u200b")})  # so text from a ticket cannot notify people
             return pull["html_url"]
 
-        # Waiting takes no worker slot. Airflow 3.1 calls the time limit execution_timeout; later versions renamed it.
-        limit = "response_timeout" if "response_timeout" in inspect.signature(HITLOperator).parameters else "execution_timeout"
-        ask = HITLOperator(
-            task_id="ask", subject="{{ params.ticket }} needs your decision",
-            body="{{ ti.xcom_pull(task_ids='work')['note'] }}\n\nAn answer starts a new run with its own budget. "
-                 "If the ticket itself is wrong, stop here, fix it in the repository and run it again.",
-            options=[ANSWER, STOP], defaults=STOP, notifiers=list(notifiers),
-            params={"answer": Param("", type="string", description="What the factory should do")},
-            **{limit: timedelta(days=days_to_answer)})
-
-        @task.short_circuit
-        def answer(reply, params):
-            """Settings for the next run: everything decided so far. Or nothing, which ends it here."""
-            if reply["chosen_options"] != [ANSWER]:
-                return None
-            if not (text := (reply["params_input"].get("answer") or "").strip()):
-                raise AirflowFailException("The answer was empty. Run the ticket again with your answer under decision.")
-            return {**{k: params[k] for k in ("ticket", "replay")}, "decision": "\n".join(filter(None, [params["decision"], text]))}
-
-        again = TriggerDagRunOperator(
-            task_id="run_again", trigger_dag_id=dag_id, trigger_run_id="{{ run_id }}__answered", skip_when_already_exists=True,
-            conf="{{ ti.xcom_pull(task_ids='answer') | tojson }}")
-
         choice = route(work.output)
-        choice >> [open_pull_request(work.output), ask]
-        ask >> answer(ask.output) >> again
+        choice >> open_pull_request(work.output)
+        if AIRFLOW_2:
+            choice >> end_with_question(dag_id, notifiers)(work.output)
+        else:
+            choice >> wait_for_answer(dag_id, days_to_answer, notifiers)
     return dag
+
+
+def end_with_question(dag_id, notifiers):
+    """Airflow 2: fail, so that the question is seen, with a link to a form that is already filled in."""
+    @task(on_failure_callback=list(notifiers))
+    def ask(result, params):
+        fields = urllib.parse.urlencode({"ticket": params["ticket"], "decision": params["decision"], "replay": json.dumps(params["replay"])})
+        raise AirflowFailException(
+            f"{params['ticket']} needs your decision.\n\n{result['note']}\n\nTo go on, write your answer under decision here, "
+            f"below any earlier one: {conf.get('webserver', 'base_url')}/dags/{dag_id}/trigger?{fields}\nThat is a new run with "
+            "its own budget. If the ticket itself is wrong, fix it in the repository and run it again.")
+
+    return ask
+
+
+def wait_for_answer(dag_id, days_to_answer, notifiers):
+    """Airflow 3: ask on the Required Actions page, and start a new run with the answer."""
+    # Waiting takes no worker slot. Airflow 3.1 calls the time limit execution_timeout; later versions renamed it.
+    limit = "response_timeout" if "response_timeout" in inspect.signature(HITLOperator).parameters else "execution_timeout"
+    ask = HITLOperator(
+        task_id="ask", subject="{{ params.ticket }} needs your decision",
+        body="{{ ti.xcom_pull(task_ids='work')['note'] }}\n\nAn answer starts a new run with its own budget. "
+             "If the ticket itself is wrong, stop here, fix it in the repository and run it again.",
+        options=[ANSWER, STOP], defaults=STOP, notifiers=list(notifiers),
+        params={"answer": Param("", type="string", description="What the factory should do")},
+        **{limit: timedelta(days=days_to_answer)})
+
+    @task.short_circuit
+    def answer(reply, params):
+        """Settings for the next run: everything decided so far. Or nothing, which ends it here."""
+        if reply["chosen_options"] != [ANSWER]:
+            return None
+        if not (text := (reply["params_input"].get("answer") or "").strip()):
+            raise AirflowFailException("The answer was empty. Run the ticket again with your answer under decision.")
+        return {**{k: params[k] for k in ("ticket", "replay")}, "decision": "\n".join(filter(None, [params["decision"], text]))}
+
+    again = TriggerDagRunOperator(
+        task_id="run_again", trigger_dag_id=dag_id, trigger_run_id="{{ run_id }}__answered", skip_when_already_exists=True,
+        conf="{{ ti.xcom_pull(task_ids='answer') | tojson }}")
+
+    ask >> answer(ask.output) >> again
+    return ask
 
 
 # One line for each dbt project.

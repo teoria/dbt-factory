@@ -212,7 +212,7 @@ check -> work -> open_pull_request
               -> ask -> answer -> run_again     (when the ticket needs a person)
 ```
 
-It needs Airflow 3.1 or newer, on any host whose workers can run your own programs. The tests run on 3.4.1 and 3.1.8.
+It needs Airflow 2.8 or newer with Python 3.9 or newer, on any host whose workers can run your own programs. On Airflow 3 it needs 3.1. The tests run on 2.8.4, 2.11.2, 3.1.8 and 3.4.1.
 
 1. **On the workers**, install git, [Claude Code](https://code.claude.com/docs/en/setup), and dbt-factory in an environment of its own, so that dbt and Airflow cannot upset each other's packages:
 
@@ -242,7 +242,9 @@ What to expect:
 - **One worker does the whole ticket**, in a fresh clone that is deleted afterwards. Only the pushed branch goes on to the next task.
 - **Retries do not pay twice.** Each answer from Claude is saved as soon as it is in, and used again if the files are still the same. The session that was cut off is asked again.
 - **Cost** is capped at `max_usd` for one run, $5 by default, over all its tries. A session that was cut off counts for its full cap.
-- **A question waits under Required Actions** for up to seven days without holding a worker. Your answer starts a new run of the same ticket, with its own budget. On Airflow 3.1 the form also shows the DAG's own fields; leave them as they are. Airflow 3.1 and 3.2 need the triggerer running for this.
+- **A question on Airflow 2** ends the run as failed, so that you notice it. The log of the `ask` task has the question and a link to the trigger form, already filled in. Write your answer under `decision` and start the run.
+- **A question on Airflow 3** waits under Required Actions for up to seven days without holding a worker. Your answer starts a new run by itself. On Airflow 3.1 the form also shows the DAG's own fields; leave them as they are. Airflow 3.1 and 3.2 need the triggerer running for this.
+- **A run with your answer** has its own budget, on both.
 - **One ticket at a time** for each DAG, unless you raise `at_once`. A ticket that already has an open pull request is refused before it costs anything.
 - **On Athena**, each run has its own schemas, so runs in other projects or on your laptop cannot remove its tables. If the policy names an `aws_profile` that the workers do not have, add `env={"FACTORY_AWS_PROFILE": ""}` to use the worker's own AWS role. A worker that is killed outright on its last try leaves its schemas behind.
 
@@ -273,6 +275,8 @@ uv pip install --python .venv-airflow/bin/python pytest apache-airflow==3.4.1 \
   -c https://raw.githubusercontent.com/apache/airflow/constraints-3.4.1/constraints-3.12.txt
 .venv-airflow/bin/python -m pytest tests/airflow
 ```
+
+For Airflow 2, also install `psycopg2-binary` and point `AIRFLOW_TEST_DB` at an empty Postgres database, as in `.github/workflows/test.yml`.
 
 The tests run the real factory on `tests/project`, with recorded answers standing in for Claude, so they are free. Many of them play a careless or hostile agent and check that it gets stopped. The checks are in `src/dbt_factory/gates.py`, and the prompts are in `src/dbt_factory/agent.py`.
 
