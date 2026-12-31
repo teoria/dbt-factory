@@ -54,6 +54,15 @@ def test_ticket_is_built_on_the_sample_and_judged_on_all_data(sampled):
     assert "production build passed" in sampled.cli("approve", "DATA-102", "--by", "Dana")
 
 
+def test_run_with_a_namespace_shares_the_sample_and_spares_other_runs(sampled, server, monkeypatch):  # noqa: F811
+    other = f"{sampled.prefix}__shop__run_data_102__base_marts"  # the same ticket, on a laptop
+    server.sql(f"create schema {other} authorization factory")
+    monkeypatch.setenv("FACTORY_NAMESPACE", "r1a2b3c4d")
+    out, run = sampled.run("DATA-102")
+    assert run["status"] == "awaiting_approval" and run["rounds"][-1]["gates"][-1]["name"] == "All data", out
+    assert sampled.schemas() == sorted([other, sampled.sample])
+
+
 def test_problem_that_the_sample_hides_is_found(sampled, server):  # noqa: F811
     """This order is not in the sample, so only all data can show that the change breaks it."""
     hidden = server.sql(f"select max(id) from raw.orders where id not in (select id from {sampled.sample}.orders)")[0]

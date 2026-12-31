@@ -2,6 +2,15 @@
 
 Why the factory works the way it does with warehouses. Newest first.
 
+## Airflow (2026-12-31)
+
+1. **One task does a whole ticket.** The steps share a worktree and built tables, and repeat up to three times. Only the pushed branch goes to the next task, so workers do not need a shared disk for it.
+2. **What must survive a worker is what was paid for.** Each answer from Claude is saved as soon as it is in, and used again only if the files are still the same. A session that was cut off counts for its full cap.
+3. **The DAG never merges.** Merging the pull request is the approval.
+4. **Airflow 2.8 is the oldest version.** It is the first with file storage that several workers can share. Airflow 2 cannot wait for a person, so there a question ends the run and links to a form that is already filled in.
+5. **Each run has a namespace for its builds** (`FACTORY_NAMESPACE`), so a run on a worker and one on a laptop cannot remove each other's tables. Production and the sample are shared, because there is one of each.
+6. **dbt-factory stays out of Airflow's own Python**, and the GitHub token stays out of the factory, where Claude and dbt run.
+
 ## Warehouses beyond DuckDB (2026-12-31)
 
 1. **Postgres first, then BigQuery and Snowflake.** Postgres can be tested for free on every change, on a real server. BigQuery came second, because a free stand-in runs dbt's real SQL for it.

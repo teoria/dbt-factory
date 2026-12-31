@@ -3,6 +3,7 @@
 Each build has its own folder (`out`) and, through the engine, its own set of tables, so two builds can be compared.
 """
 import hashlib
+import os
 import re
 import threading
 from contextlib import contextmanager
@@ -192,6 +193,11 @@ class Warehouse:
         """
         parts = [re.sub(r"[^a-z0-9]+", "_", p.lower()) for p in folder.relative_to(project().state).parts]
         name = re.sub(r"[^a-z0-9]+", "_", project().name.lower())
+        # Runs of the same ticket on two machines stay apart if each has its own namespace. They share production and the sample.
+        if (own := os.environ.get("FACTORY_NAMESPACE")) and parts[0] in ("runs", "drafts", "watch"):
+            if not re.fullmatch(r"[a-z0-9]+", own):
+                raise Stop("FACTORY_NAMESPACE may only hold lowercase letters and digits.")
+            name = f"{name}__{own}"
         # The project and the ticket. What follows them is short.
         head = "__".join([self.c["schema_prefix"], name, *parts[:2]]).replace("__runs__", "__run_")
         room = self.max_name - 33  # for the build and the schema names of the dbt project
@@ -347,7 +353,9 @@ class Athena(Warehouse):
         self.c, self.s3_dir, self.sqlglot = config, config["s3_dir"].rstrip("/"), sqlglot
         self.check_names()
         self.workgroup = config.get("workgroup", "primary")
-        self.session = boto3.Session(profile_name=config.get("aws_profile"), region_name=config["region"])
+        # Another machine may sign in another way: FACTORY_AWS_PROFILE names its profile, or is empty for the default.
+        config["aws_profile"] = os.environ.get("FACTORY_AWS_PROFILE", config.get("aws_profile")) or None
+        self.session = boto3.Session(profile_name=config["aws_profile"], region_name=config["region"])
         self.con = pyathena.connect(session=self.session, region_name=config["region"], work_group=self.workgroup,
                                     s3_staging_dir=f"{self.s3_dir}/results/", schema_name=next(iter(self.sources.values())),
                                     poll_interval=0.3)
@@ -480,6 +488,10 @@ class Athena(Warehouse):
         """Athena checks the SQL for free, but does not say how much it would scan."""
         self.execute(out, f"explain {self.translate(out, sql)}")
         return {"tables": sorted({f"{t.db}.{t.name}" for t in self.reads(sql)[1]})}
+
+    def env(self):
+        """How dbt signs in to AWS when there is no profile, as on a server. Agents may not use env_var in models."""
+        return {k: v for k, v in os.environ.items() if k.startswith("AWS_")}
 
     def usage(self):
         return {"queries": self.queries, "scanned_mb": round(self.scanned / 1e6, 3)}

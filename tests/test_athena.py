@@ -182,3 +182,31 @@ def test_a_persons_query_never_returns_more_rows(athena, sql, end):
     athena.look(STATE / "prod", sql, 11, 30)
     assert ran[0].endswith(end) and '"poc".t' in ran[0]
     assert athena.estimate(STATE / "prod", sql)["tables"][0] == "raw.t" and ran[1].startswith("explain SELECT")
+
+
+def test_a_namespace_keeps_runs_of_the_same_ticket_apart(athena, monkeypatch):
+    plain = athena.space(STATE / "runs/DATA-1")
+    monkeypatch.setenv("FACTORY_NAMESPACE", "r1")
+    mine = "poc__shop__r1__run_data_1__base_marts"
+    pager = type("Pg", (), {"paginate": lambda s: [{"DatabaseList": [{"Name": n} for n in (
+        mine, "poc__shop__run_data_1__base_marts", "poc__shop__r2__run_data_1__base_marts")]}]})()
+    athena.glue = type("G", (), {"get_paginator": lambda s, n: pager})()
+    assert plain == "poc__shop__run_data_1" and athena.databases(STATE / "runs/DATA-1") == [mine]
+    assert athena.logical(STATE / "runs/DATA-1/base", mine) == "main_marts"
+    # There is one production and one sample, whoever builds them.
+    assert athena.space(STATE / "prod") == "poc__shop__prod" and athena.space(STATE / "sample/raw") == "poc__shop__sample__raw"
+    # Postgres allows only 63 characters, and the namespace must still count after shortening.
+    athena.max_name = 63
+    short = athena.space(STATE / "runs/DATA-1/round-1")
+    monkeypatch.setenv("FACTORY_NAMESPACE", "r2")
+    assert short != athena.space(STATE / "runs/DATA-1/round-1")
+    monkeypatch.setenv("FACTORY_NAMESPACE", "a__b")
+    with pytest.raises(engines.Stop):
+        athena.space(STATE / "runs/DATA-1")
+
+
+def test_dbt_gets_the_aws_sign_in_and_nothing_else(athena, monkeypatch):
+    monkeypatch.setenv("AWS_ROLE_ARN", "role")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "secret")
+    assert athena.env()["AWS_ROLE_ARN"] == "role" and all(k.startswith("AWS_") for k in athena.env())
+    assert engines.DuckDB().env() == {}

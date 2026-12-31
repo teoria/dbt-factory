@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -59,6 +60,9 @@ def main():
     c.add_argument("--agent", choices=["claude", "replay"], default="claude")
     c.add_argument("--record", action="store_true", help="save the sessions so they can be replayed")
     c.add_argument("--no-ship", action="store_true", help="stop before shipping a low-risk change")
+    c.add_argument("--decision", metavar="TEXT", help="your answer to what stopped the last run")
+    c.add_argument("--max-usd", type=float, metavar="USD", help="spending cap for the whole ticket")
+    c.add_argument("--resume", metavar="FOLDER", help="save paid answers here, and reuse the ones already there")
     c = command("replay", "replay a recorded ticket, for free")
     c.add_argument("--no-ship", action="store_true", help="stop before shipping a low-risk change")
     command("review", "show what an approver needs to know")
@@ -85,8 +89,11 @@ def main():
     c.add_argument("--sample", action="store_true", help="query the sample")
     c.add_argument("--json", action="store_true", help="for other programs")
     command("status", "list every run", ticket=False)
+    command("airflow-dag", "print an Airflow DAG that runs tickets and opens pull requests", ticket=False)
 
     o = p.parse_args()
+    # A server stops a job with SIGTERM. Leave the way Ctrl-C does, so the run still cleans up after itself.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("Stopped: told to stop from outside."))
     try:
         match o.cmd:
             case "init":
@@ -94,7 +101,10 @@ def main():
             case "from-jira":
                 jira.convert(jira_text(o.file), o.id, o.agent, o.record)
             case "run":
-                pipeline.run(o.ticket, o.agent, o.record, not o.no_ship)
+                # The recorded answers and the saved ones are two different things; mixing them would confuse both.
+                if o.resume and (o.record or o.agent != "claude"):
+                    raise Stop("--resume only works with live answers, and not together with --record.")
+                pipeline.run(o.ticket, o.agent, o.record, not o.no_ship, o.decision, o.max_usd, o.resume)
             case "replay":
                 pipeline.run(o.ticket, "replay", auto_ship=not o.no_ship)
             case "review":
@@ -122,6 +132,8 @@ def main():
                     raise Stop("--rows and --seconds must be above 0.")
                 found = ask.query(o.sql or sys.stdin.read(), o.sample, o.rows, o.seconds)
                 print(as_json(found) if o.json else ask.show(found), flush=True)
+            case "airflow-dag":
+                print((Path(__file__).parent / "templates/airflow_dag.py").read_text(), end="")
             case "status":
                 pipeline.status()
     except Stop as e:

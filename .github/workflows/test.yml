@@ -37,3 +37,35 @@ jobs:
           GOTOOLCHAIN: go1.25.5
           CGO_ENABLED: "0"
       - run: uv run --locked --all-extras --python 3.13 pytest -v tests/test_bigquery.py
+
+  airflow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        include:
+          - { airflow: "2.8.4", python: "3.11" }
+          - { airflow: "2.11.2", python: "3.12" }
+          - { airflow: "3.1.8", python: "3.12" }
+          - { airflow: "3.4.1", python: "3.12" }
+    services:
+      postgres:  # only Airflow 2 uses it
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      AIRFLOW_TEST_DB: postgresql+psycopg2://postgres@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - run: uv sync --locked --python 3.12
+      - name: Airflow gets an environment of its own, as it should on a worker
+        run: |
+          uv venv .venv-airflow --python ${{ matrix.python }}
+          uv pip install --python .venv-airflow/bin/python pytest psycopg2-binary "apache-airflow==${{ matrix.airflow }}" \
+            -c "https://raw.githubusercontent.com/apache/airflow/constraints-${{ matrix.airflow }}/constraints-${{ matrix.python }}.txt"
+      - run: .venv-airflow/bin/python -m pytest tests/airflow

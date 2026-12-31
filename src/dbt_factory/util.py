@@ -21,6 +21,10 @@ class Stop(Exception):
     """An expected reason to stop, shown to the person without a traceback."""
 
 
+class OverBudget(Stop):
+    """The money for this ticket is spent. Trying again would not help."""
+
+
 @cache
 def project():
     """The dbt project the command was run from. It may be a whole repository or a folder in one."""
