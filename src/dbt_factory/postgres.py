@@ -1,10 +1,12 @@
 """Postgres: one group of schemas per build, in one database."""
 import os
+import re
+import secrets
 from contextlib import contextmanager
 
 import duckdb
 
-from .engines import Refused, Warehouse, quoted
+from .engines import NO_TEXT, Refused, Warehouse, quoted
 from .util import DBT_TIMEOUT, Stop, policy, project
 
 PASSWORD = "FACTORY_DB_PASSWORD"
@@ -17,6 +19,7 @@ class Postgres(Warehouse):
     name, dialect, max_name = "Postgres", "postgres", 63
     build_help = ("dbt compares unit test rows on Postgres as text. Write each expected number in quotes, exactly as Postgres "
                   "prints it: '25.50' for a numeric(12, 2), and '0' for a 0 that comes from coalesce(x, 0). ")
+    can_sample = True
     guarded = ("database", "grants", "pre-hook", "post-hook", "sql_header")
     # They read tables, files or other servers that are named inside a text, or change something outside the query.
     forbidden_functions = (r"(query|table|cursor|schema|database)_to_xml\w*|ts_stat|dblink\w*|lo_\w+|set_config|setval|nextval|"
@@ -46,14 +49,14 @@ class Postgres(Warehouse):
         return f"-c statement_timeout={int(policy().get('dbt_timeout_seconds', DBT_TIMEOUT) * 1000)}"
 
     @contextmanager
-    def cursor(self, write=False):
+    def cursor(self, write=False, isolation=None):
         """A connection per use, because an agent's session can outlast one."""
         c = self.c
         con = self.driver.connect(host=c["host"], port=c.get("port", 5432), dbname=c["database"], user=c["user"],
                                   password=os.environ.get(PASSWORD) or None, sslmode=c.get("sslmode", "prefer"),
                                   connect_timeout=10, options=self.options(), application_name="dbt-factory")
         try:
-            con.set_session(readonly=not write)
+            con.set_session(readonly=not write, isolation_level=isolation)
             with con, con.cursor() as cur:
                 yield cur
         finally:
@@ -89,6 +92,8 @@ class Postgres(Warehouse):
         if not creates:
             raise Stop(f"The role {self.c['user']} may not create schemas in {self.c['database']}. "
                        f"Run: grant create on database {self.c['database']} to {self.c['user']}")
+        if self.sampled:
+            self.check_sample()
         seen = {s for s, *_ in self.catalog_columns(list(self.sources.values()))}
         for schema in self.sources.values():
             if schema not in seen:
@@ -129,6 +134,132 @@ class Postgres(Warehouse):
                 if rows:
                     execute_values(cur, f"insert into {table} values %s", rows)
             yield f"created  {schema}.{f.stem} ({len(rows)} rows)"
+
+    def check_sample(self):
+        """The sample must exist and look like the tables it came from."""
+        real, sample = ({(name, *rest) for name, schema in names.items() for s, *rest in rows if s == schema}
+                        for names in (self.real_sources, self.sample_schemas)
+                        for rows in [self.catalog_columns(list(names.values()))])
+        if not sample:
+            raise Stop("There is no sample yet. Run `uv run factory sample`.")
+        tables = {c[:2] for c in sample}
+        if changed := sorted({c[:2] for c in {c for c in real if c[:2] in tables} ^ sample}):
+            raise Stop(f"{'.'.join(changed[0])} has other columns now than when the sample was made. Run `uv run factory sample`.")
+
+    def foreign_keys(self, tables):
+        from .sample import Link
+        names = {real: name for name, real in self.real_sources.items()}
+        rows = self.run("""select cn.nspname, c.relname, ca.attname, pn.nspname, p.relname, pa.attname
+                           from pg_catalog.pg_constraint as k
+                           join pg_catalog.pg_class as c on c.oid = k.conrelid
+                           join pg_catalog.pg_namespace as cn on cn.oid = c.relnamespace
+                           join pg_catalog.pg_class as p on p.oid = k.confrelid
+                           join pg_catalog.pg_namespace as pn on pn.oid = p.relnamespace
+                           join pg_catalog.pg_attribute as ca on ca.attrelid = c.oid and ca.attnum = k.conkey[1]
+                           join pg_catalog.pg_attribute as pa on pa.attrelid = p.oid and pa.attnum = k.confkey[1]
+                           where k.contype = 'f' and cardinality(k.conkey) = 1
+                             and cn.nspname = any(%s) and pn.nspname = any(%s) order by 1, 2, 3""", (list(names), list(names)))[1]
+        links = [Link((names[a], b), c, (names[d], e), f) for a, b, c, d, e, f in rows]
+        return [k for k in links if k.fk in tables.get(k.child, {}) and k.key in tables.get(k.parent, {})]
+
+    def fill_sample(self, tables, steps, links, masked, size, pattern):
+        """Copy the chosen rows in one transaction, from one moment in time. Rows are put together in temporary tables that
+        only this connection sees, and personal data is masked on the way out of them."""
+        pick = {t: f"pick_{i}" for i, t in enumerate(steps)}
+        real = {t: f"{quoted(self.real_sources[t[0]])}.{quoted(t[1])}" for t in steps}
+        # The same rows every time, and not the oldest ones.
+        order, most, salt, counts = "order by hashtextextended(cast(t as text), 0)", size * 50, secrets.token_hex(16), {}
+
+        def match(col_a, type_a, b, col_b, type_b, no=False):
+            """Rows whose value is in b. Types may differ between tables, and then the text decides."""
+            x, y = (f"t.{quoted(col_a)}", f"p.{quoted(col_b)}")
+            if type_a != type_b:
+                x, y = f"cast({x} as text)", f"cast({y} as text)"
+            return f"{'not ' if no else ''}exists (select 1 from {b} as p where {y} = {x})"
+
+        with self.cursor(write=True, isolation="REPEATABLE READ") as cur:
+            def count(name):
+                cur.execute(f"select count(*) from {name}")
+                return cur.fetchone()[0]
+
+            cut = set()
+            for t, link in steps.items():
+                limit, where = size, "true"
+                if link:
+                    limit = most
+                    where = match(link.fk, tables[t][link.fk], pick[link.parent], link.key, tables[link.parent][link.key])
+                cur.execute(f"create temp table {pick[t]} on commit drop as select t.* from {real[t]} as t where {where} {order} limit {limit + 1}")
+                if count(pick[t]) > limit:
+                    if link:
+                        cut.add(t)
+                    elif any(k.parent == t and k.child != t and k.child in counts for k in links):
+                        # Its rows are chosen by the tables that refer to it.
+                        cur.execute(f"truncate {pick[t]}")
+                    if count(pick[t]):
+                        cur.execute(f"delete from {pick[t]} where ctid in (select ctid from {pick[t]} order by ctid desc limit 1)")
+                counts[t] = 0
+            for _ in range(20):  # a table can refer to itself, and a chain has an end
+                added = 0
+                for k in links:
+                    child, parent = tables[k.child][k.fk], tables[k.parent][k.key]
+                    cur.execute(f"insert into {pick[k.parent]} select t.* from {real[k.parent]} as t where "
+                                + match(k.key, parent, pick[k.child], k.fk, child) + " and "
+                                + match(k.key, parent, pick[k.parent], k.key, parent, no=True))
+                    added += cur.rowcount
+                if not added:
+                    break
+            for schema in self.sample_schemas.values():
+                cur.execute(f"drop schema if exists {quoted(schema)} cascade")
+                cur.execute(f"create schema {quoted(schema)}")
+            for t in steps:
+                cols = ", ".join(f"{self.mask(c, dtype, c in masked[t], salt, pattern)} as {quoted(c)}" for c, dtype in tables[t].items())
+                cur.execute(f"create table {quoted(self.sample_schemas[t[0]])}.{quoted(t[1])} as select {cols} from {pick[t]}")
+                counts[t] = count(pick[t]), t in cut
+            self.queries += 1
+        return counts
+
+    def mask(self, col, dtype, always, salt, pattern):
+        """The same value always gets the same mask, so joins still work. The salt is thrown away, so nobody can guess values
+        and compare. An email stays an email, so that the check for personal data still finds it in the models."""
+        c, text = quoted(col), f"cast({quoted(col)} as text)"
+        pattern = pattern.replace("'", "''")
+        digest = f"md5('{salt}' || {text})"
+        email, other = f"'user_' || left({digest}, 12) || '@example.com'", f"'masked_' || left({digest}, 12)"
+        number = f"cast(cast('x' || left({digest}, 13) as bit(52)) as bigint)"
+        base = re.sub(r"[ (].*", "", dtype)
+        if NO_TEXT.fullmatch(dtype):
+            if not always:
+                return c
+            new = {"integer": f"{number} % 2147483647", "bigint": number,
+                   "date": f"date '1950-01-01' + cast({number} % 20000 as int)",
+                   "timestamp": f"date '1950-01-01' + cast({number} % 20000 as int)"}.get(base, "null")
+            if dtype == "numeric":
+                new = number
+            return f"case when {c} is not null then cast({new} as {dtype}) end"
+        if base in ("text", "character", "citext"):
+            return f"cast(case when {text} ~* '{pattern}' then {email} when {str(always).lower()} then {other} else {text} end as {dtype})"
+        found = f"to_{base}({email})" if base in ("json", "jsonb") else "null"
+        return (f"case when {c} is null then null when {str(always).lower()} or {text} ~* '{pattern}' "
+                f"then cast({found} as {dtype}) else {c} end")
+
+    def compare(self, a, b):
+        """How two tables differ, worked out by the server. Each is a build, a schema and a name."""
+        def read(out, schema, name):
+            found = [(c, d) for s, t, c, d in self.columns(out) if (s, t) == (schema, name)]
+            return f"{quoted(self.physical(out, schema))}.{quoted(name)}", dict(found)
+        (ta, ca), (tb, cb) = read(*a), read(*b)
+
+        def pick(table, cols):
+            # Some types, such as json, have no equality.
+            both = [quoted(c) if NO_TEXT.fullmatch(cols[c]) and NO_TEXT.fullmatch(other[c]) else f"cast({quoted(c)} as text)"
+                    for other in [cb if cols is ca else ca] for c in ca if c in cb]
+            return f"select {', '.join(both) or '1'} from {table}"
+        x, y = pick(ta, ca), pick(tb, cb)
+        before, after, gone, new = self.run(
+            f"select (select count(*) from {ta}), (select count(*) from {tb}), "
+            f"(select count(*) from ({x} except all {y}) as d), (select count(*) from ({y} except all {x}) as d)")[1][0]
+        return {"rows_before": before, "rows_after": after, "rows_changed": max(gone, new),
+                "columns_added": [c for c in cb if c not in ca], "columns_removed": [c for c in ca if c not in cb]}
 
     def profile(self, out):
         return {"type": "postgres", "host": self.c["host"], "port": self.c.get("port", 5432), "user": self.c["user"],

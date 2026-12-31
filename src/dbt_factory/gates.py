@@ -4,9 +4,10 @@ import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 from . import agent
-from .engines import engine
+from .engines import NO_TEXT, engine, using_sample
 from .util import Stop, built, clean_env, dbt, dbt_results, manifest, project
 
 
@@ -72,7 +73,7 @@ def check_name(unique_id, node):
     return rest[0]
 
 
-def run_all(folder, out):
+def run_all(folder, out, *select):
     """Build every model even if tests fail, then run every test. Returns results by check name, and dbt's log.
 
     `dbt build` skips whatever comes after a failing test, which would leave nothing to compare.
@@ -80,7 +81,7 @@ def run_all(folder, out):
     found, logs = {}, ""
     for command, *options in (("build", "--exclude-resource-type", "test", "--exclude-resource-type", "unit_test"), ("test",)):
         (out / "target/run_results.json").unlink(missing_ok=True)
-        _, log = dbt(command, folder, out, *options)
+        _, log = dbt(command, folder, out, *options, *select)
         results = dbt_results(out)
         if results is None:
             return None, log
@@ -193,11 +194,6 @@ def coverage(ctx):
     return not problems, "\n".join(problems) or "Changed models are described and tested"
 
 
-# Column types that cannot hold an email. Every other type is searched, so one with a new name is never skipped.
-NO_TEXT = re.compile(r"(u?(tiny|small|medium|big|huge)?int(eger)?\d*|decimal|numeric|bignumeric|double|float\d*|real|bool(ean)?|date"
-                     r"|datetime|time|timestamp\w*|interval|uuid|bytea|blob|binary)([ (][^\[<{]*)?", re.I)
-
-
 def personal_data(ctx):
     """Look at the built tables, not the code: a renamed email column is still an email column."""
     rule, problems = ctx.policy["personal_data"], []
@@ -290,6 +286,116 @@ def blast_radius(ctx):
     if surprise:
         return False, f"These models changed but the ticket does not list them: {', '.join(surprise)}"
     return True, f"{len({d['model'] for d in ctx.diff})} existing models changed, all expected" if ctx.diff else "No existing model changed"
+
+
+def touched(ctx):
+    """Models that this change edits, or that have an edited test."""
+    m, found = manifest(ctx.new), set()
+    for key, n in {**m["nodes"], **m.get("unit_tests", {})}.items():
+        files = {n["original_file_path"], (n.get("patch_path") or "").split("://")[-1]}
+        if files & set(ctx.changed):
+            found |= {key} if n["resource_type"] == "model" else set(n["depends_on"]["nodes"])
+    return {k for k in found if k.startswith("model.")}
+
+
+def full_selection(ctx, start):
+    """What to build to judge a change on all data: the changed models, what depends on them, and all that those need."""
+    m = manifest(ctx.new)
+    needs = {k: set(n["depends_on"].get("nodes", [])) for k, n in m["nodes"].items()}
+    kind = {k: n["resource_type"] for k, n in m["nodes"].items()}
+
+    def reach(todo, step):
+        found, todo = set(todo), list(todo)
+        while todo:
+            new = step(todo.pop()) - found
+            found |= new
+            todo += new
+        return found
+
+    affected = reach(start, lambda k: {c for c, deps in needs.items() if k in deps and kind[c] in ("model", "snapshot")})
+    wanted = affected | {d for c, deps in needs.items() if kind[c] == "test" and deps & affected for d in deps}
+    # The ticket's checks and the tester's queries read tables too.
+    alias = {(engine().logical(ctx.new, n["schema"]), n["alias"]): k for k, n in m["nodes"].items() if kind[k] in ("model", "snapshot", "seed")}
+    for q in [c["sql"] for c in ctx.ticket["done_when"]] + [p["sql"] for p in ctx.probes]:
+        try:
+            wanted |= {alias[k] for t in engine().reads(q)[1] if (k := (t.db.lower(), t.name)) in alias}
+        except engine().Error:
+            pass  # the check itself reports it
+    wanted = {k for k in reach(wanted, lambda k: needs.get(k, set())) if kind.get(k) in ("model", "snapshot", "seed")}
+    return affected, wanted
+
+
+def full_data(ctx):
+    """The sample cannot show everything, so judge the change once more on all raw data."""
+    start = touched(ctx)
+    if not start:
+        return True, "No model or test of a model changed"
+    affected, wanted = full_selection(ctx, start)
+    base, new = ctx.base.parent / "full-base", ctx.base.parent / "full-new"
+    m = manifest(ctx.new)
+    old = {k for k in wanted if k in manifest(ctx.base)["nodes"]}
+
+    def select(keys):
+        return ("--select", *sorted({m["nodes"][k]["name"] for k in keys}), "--indirect-selection", "buildable")
+
+    with using_sample(False):
+        try:
+            for out in (base, new):
+                engine().prepare(out, ctx.raw)
+            before = {}
+            if old:
+                with ctx.original() as folder:
+                    before, log = run_all(folder, base, *select(old))
+                if before is None:
+                    raise Stop(f"dbt could not start on all data, before any change.\n{log[-1500:]}")
+            ok, log = dbt("compile", ctx.work, new)
+            if not ok:
+                return False, log[-4000:]
+            if problems := engine().unsafe(new, manifest(new), manifest(ctx.base)):
+                return False, "Nothing was built, because this is not allowed:\n" + "\n".join(problems)
+            state = engine().raw_state(new)
+            after, log = run_all(ctx.work, new, *select(wanted))
+            if after is None:
+                return False, log[-4000:]
+            worse = [f"{check}: fails on all data, and did not fail like this before the change" for check, now in after.items()
+                     if now["bad"] and not (now["bad"] == before.get(check, {}).get("bad") and now["rows"] <= before[check]["rows"])]
+            if worse:
+                return False, "\n".join(worse) + "\n\n" + log[-4000:]
+            if changed := [t for t in state if state[t] != engine().raw_state(new).get(t)]:
+                return False, f"The build modified {changed[0]}"
+            full = SimpleNamespace(**{**vars(ctx), "base": base, "new": new})
+            passed, detail = personal_data(full)
+            if not passed:
+                return False, detail
+            if failed := failed_checks(ctx.ticket, new):
+                return False, "On all data:\n" + "\n".join(failed)
+            if errors := run_probes(ctx.probes, new):
+                return False, f"The tester's queries do not run on all data:\n{errors}"
+            if problems := broken(ctx.probes):
+                return False, f"On all data:\n{problems}"
+            diff = []
+            was, now = {n["unique_id"]: n for n in models(base).values()} if old else {}, {n["unique_id"]: n for n in models(new).values()}
+            for k in sorted(affected & now.keys() & was.keys()):
+                a, b = was[k], now[k]
+                if "ephemeral" in (a["config"]["materialized"], b["config"]["materialized"]):
+                    continue
+                d = {"model": b["name"]}
+                if built(base).get(k) == "success":
+                    d |= engine().compare((base, a["schema"], a["alias"]), (new, b["schema"], b["alias"]))
+                else:
+                    d |= {"not_built_before": True, "rows_before": 0, "rows_changed": 0, "columns_added": [], "columns_removed": [],
+                          "rows_after": engine().compare(*[(new, b["schema"], b["alias"])] * 2)["rows_after"]}
+                if d["rows_changed"] or d["columns_added"] or d["columns_removed"] or d.get("not_built_before"):
+                    diff.append(d | {"data": "all data"})
+        finally:
+            for out in (base, new):
+                engine().clean(out)
+    ctx.diff = [{**d, "data": "sample"} for d in ctx.diff] + diff
+    surprise = [d["model"] for d in diff if d["model"] not in ctx.ticket["may_change"] and not d.get("not_built_before")]
+    if surprise:
+        return False, f"On all data these models change, but the ticket does not list them: {', '.join(surprise)}"
+    return True, f"{len(wanted)} models built on all data. " + (
+        ", ".join(f"{d['model']}: {d['rows_changed']} of {d['rows_after']} rows change" for d in diff) or "No existing row changes")
 
 
 def table_list(out):

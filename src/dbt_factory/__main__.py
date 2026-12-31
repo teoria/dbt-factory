@@ -48,6 +48,7 @@ def main():
     c = command("watch", "test new raw data and open draft tickets for failures", ticket=False)
     c.add_argument("--raw", metavar="FOLDER", help="a folder of CSV files, if not the one in policy.yml")
     command("load-raw", "copy the raw CSV files to the warehouse, once (not for DuckDB)", ticket=False)
+    command("sample", "copy a small, masked part of the raw tables, for runs to build on", ticket=False)
     command("check", "test the warehouse connection and build the project once", ticket=False)
     command("status", "list every run", ticket=False)
 
@@ -72,6 +73,8 @@ def main():
                 pipeline.watch(o.raw)
             case "load-raw":
                 pipeline.load_raw()
+            case "sample":
+                pipeline.sample()
             case "check":
                 pipeline.check()
             case "status":

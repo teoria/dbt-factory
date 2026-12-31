@@ -4,6 +4,7 @@ Each build has its own folder (`out`) and, through the engine, its own set of ta
 """
 import hashlib
 import re
+from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
 
@@ -12,6 +13,10 @@ import duckdb
 from .util import Stop, policy, project
 
 LOGICAL = "main"  # what dbt's target schema is called in tickets, whatever it is called in the warehouse
+
+# Column types that cannot hold an email. Every other type is searched, so one with a new name is never skipped.
+NO_TEXT = re.compile(r"(u?(tiny|small|medium|big|huge)?int(eger)?\d*|decimal|numeric|bignumeric|double|float\d*|real|bool(ean)?|date"
+                     r"|datetime|time|timestamp\w*|interval|uuid|bytea|blob|binary)([ (][^\[<{]*)?", re.I)
 
 
 @cache
@@ -28,10 +33,22 @@ def engine():
     raise Stop(f"Unknown engine in factory/policy.yml: {config.get('type')}")
 
 
+@contextmanager
+def using_sample(on):
+    """Inside this block, builds and queries see the sample instead of all raw data, if the project has one."""
+    db = engine()
+    before, db.sampled = db.sampled, on and db.has_sample
+    try:
+        yield
+    finally:
+        db.sampled = before
+
+
 class DuckDB:
     """One file per build, with the raw CSV files loaded into it."""
     name, sql_help, build_help, Error = "DuckDB", "", "", duckdb.Error
     guards = False  # the file is the sandbox
+    has_sample = sampled = False
     sources = {"raw": "raw"}
 
     def db(self, out):
@@ -109,13 +126,30 @@ class Warehouse:
     guarded = ()  # settings that would let a model reach outside its build
     forbidden_functions = None  # a pattern
 
+    can_sample = False
+    sampled = False  # whether raw.* means the sample right now
+
     @property
-    def sources(self):
+    def has_sample(self):
+        return self.can_sample and "sample" in self.c
+
+    @property
+    def real_sources(self):
         """Raw schemas that may be read: their name in tickets, and their name in the warehouse."""
         return self.c.get("sources") or {"raw": self.c["raw_schema"]}
 
+    @property
+    def sources(self):
+        return self.sample_schemas if self.sampled else self.real_sources
+
+    @property
+    def sample_schemas(self):
+        return {name: self.space(project().state / "sample" / name) for name in self.real_sources}
+
     def check_names(self):
         """Stop on a bad setting. These names end up in SQL."""
+        if "sample" in self.c and not self.can_sample:
+            raise Stop("engine.sample only works with Postgres for now.")
         if not isinstance(self.sources, dict):
             raise Stop("engine.sources lists the raw schemas as `name in tickets: name in the warehouse`.")
         for k, v in {"schema_prefix": self.c["schema_prefix"], **{f"sources.{k}": v for k, v in self.sources.items()}}.items():

@@ -87,10 +87,15 @@ def dbt(command, folder: Path, out: Path, *options):
     out.mkdir(parents=True, exist_ok=True)
     (out / "profiles.yml").write_text(
         yaml.safe_dump({project().profile: {"target": "factory", "outputs": {"factory": engine().profile(out)}}}))
+    db = engine()
+    start = [str(Path(sys.executable).parent / "dbt"), "--no-use-colors"]
+    if db.sampled:
+        start = [sys.executable, "-P", "-m", "dbt_factory.on_sample",
+                 json.dumps({real: db.sample_schemas[name] for name, real in db.real_sources.items()})]
     limit = policy().get("dbt_timeout_seconds", DBT_TIMEOUT)
     try:
         p = subprocess.run(
-            [str(Path(sys.executable).parent / "dbt"), "--no-use-colors", command,
+            [*start, command,
              "--project-dir", str(folder), "--profiles-dir", str(out),
              "--target-path", str(out / "target"), "--log-path", str(out / "logs"), *options],
             env=clean_env() | engine().env(), capture_output=True, text=True, timeout=limit)
