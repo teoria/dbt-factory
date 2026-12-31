@@ -103,7 +103,24 @@ Copy the issue's text, with its key on the first line, into a file. Or paste it 
 uv run factory from-jira issue.txt
 ```
 
-An agent reads your project and drafts `factory/tickets/DATA-104.yml`, including the SQL checks. The top of the file lists what Jira leaves open, and what each check does on today's data. **It is always a draft.** Answer the questions, read the SQL, then set `status: ready`. If the key is not on the first line, add `--id DATA-104`. The text you paste is sent to Claude. This does not connect to Jira.
+An agent reads your project and drafts `factory/tickets/DATA-104.yml`, including the SQL checks. The top of the file lists what Jira leaves open, and what each check does on today's data. **It is always a draft.** Answer the questions, read the SQL, then set `status: ready`.
+
+Each question is at the end of the file, with possible answers and what each one changes:
+
+```yaml
+questions:
+- question: Do gift cards count as payments?
+  answers:
+  - answer: 'Yes'
+    changes: 'Nothing: the checks already count them'
+  - answer: 'No'
+    changes: Orders paid by gift card go down, and the first check must leave them out
+  answer: ''                  # you write this, in your own words if none of them fits
+```
+
+A ticket with an unanswered question does not run. Your answers go to every agent. The checks follow the first possible answer, so change the SQL if you choose another.
+
+If the key is not on the first line, add `--id DATA-104`. The text you paste is sent to Claude. This does not connect to Jira.
 
 ## Incidents
 
@@ -160,6 +177,24 @@ A run ends in one of these states:
 | `needs_human` | The ticket breaks a rule, is unclear, or proves nothing | Fix the ticket and run it again |
 | `blocked` | Still failing after the last round | Read the review, then fix the ticket or the rules |
 | `error` | Something outside the ticket stopped it, such as a timeout | Read the message and run it again |
+
+### Read a run from another program
+
+Each run is in `.factory/runs/<TICKET>/run.json`, which is always complete JSON, also while the run goes on. These fields say what is happening and what changed:
+
+| Field | What it holds |
+|---|---|
+| `status` | `running`, or one of the states above |
+| `started_at`, `finished_at` | Times in UTC |
+| `step` | Only while running: `name` is `prepare`, `plan`, `build`, `test` (the checks) or `verify` (the independent test), with its `started_at`, the `round`, and which `check` |
+| `rounds` | What the builder said in each round, and each check's result |
+| `diff` | Existing models whose data changes, once the checks pass: row counts, columns, and the fields below |
+| `new_models` | Models that did not exist before, with the same fields as `diff` |
+| `[].totals` | The sum of each number column, before and after |
+| `[].key`, `[].rows` | Up to five changed rows, before and after. Only for models with a column that dbt tests as `unique`, and never for staging |
+| `[].hidden_columns` | Columns left out of `totals` and `rows`, because their name or values look like personal data |
+
+The rows are real values from your data. They are only in this file, not on the review page. The same rules as the personal data check decide what is left out, so a renamed phone or name column can still get through.
 
 ## How it works
 

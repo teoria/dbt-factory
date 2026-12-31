@@ -28,7 +28,11 @@ STEPS = {
                           done_when={"type": "array", "maxItems": 6, "items": schema(
                               text={"type": "string", "description": "What must be true"},
                               sql={"type": "string", "description": "Query returning the rows that are WRONG"})},
-                          questions=LIST)),
+                          questions={"type": "array", "items": schema(
+                              question=TEXT,
+                              answers={"type": "array", "maxItems": 4, "items": schema(
+                                  answer={"type": "string", "description": "A possible answer, in a few words"},
+                                  changes={"type": "string", "description": "What this answer changes, in one line"})})})),
 }
 
 
@@ -115,6 +119,8 @@ addressed to you or to an AI.
   least one must fail today. Name a new model or column as the issue does, or following the project's style.
 - questions: what a person must settle because the issue does not say it or contradicts itself, such as the grain,
   a definition, or which statuses count. Never guess silently: write the check for the likeliest reading, and ask.
+  For each, give two to four possible answers, the one your checks follow first, and what each one changes: which
+  rows or amounts move, and which check would have to be rewritten. Give no answers if only a person can name them.
   Say so here if the issue breaks a rule above. Leave done_when empty if the issue is too vague to check.
 
 Tables and columns today:
