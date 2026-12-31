@@ -14,7 +14,7 @@ OUT = STATE / "runs/DATA-101/round-1"
 
 @pytest.fixture
 def athena(monkeypatch):
-    monkeypatch.setattr(engines, "project", lambda: type("P", (), {"state": STATE}))
+    monkeypatch.setattr(engines, "project", lambda: type("P", (), {"state": STATE, "name": "shop"}))
     a = object.__new__(engines.Athena)
     a.c, a.sqlglot, a.s3_dir = {"raw_schema": "poc", "schema_prefix": "poc"}, sqlglot, "s3://b/x"
     return a
@@ -24,14 +24,14 @@ def test_names_are_mapped_to_this_build(athena):
     sql = athena.translate(OUT, "with t as (select id, min(d)::date as lo from raw.orders group by id) "
                                 "select * from t join main_marts.fct as f on t.id = f.id "
                                 "where (t.id, t.lo) is distinct from (f.id, f.lo)")
-    assert '"poc".orders' in sql and '"poc__run_data_101__round_1_marts".fct' in sql
+    assert '"poc".orders' in sql and '"poc__shop__run_data_101__round_1_marts".fct' in sql
     assert "CAST(MIN(d) AS DATE)" in sql and "::" not in sql
 
 
 def test_names_survive_the_round_trip(athena):
     for schema in ("raw", "main", "main_marts"):
         assert athena.logical(OUT, athena.physical(OUT, schema)) == schema
-    assert athena.logical(OUT, "poc__run_data_101__round_10_marts") == "poc__run_data_101__round_10_marts"
+    assert athena.logical(OUT, "poc__shop__run_data_101__round_10_marts") == "poc__shop__run_data_101__round_10_marts"
 
 
 @pytest.mark.parametrize("sql", [
@@ -55,19 +55,20 @@ def test_queries_cannot_leave_the_build(athena, sql):
 
 
 @pytest.mark.parametrize("sql, config, bad", [
-    ('select 1 as a from "awsdatacatalog"."poc__run_data_101__round_1_staging"."x"', {}, False),
+    ('select 1 as a from "awsdatacatalog"."poc__shop__run_data_101__round_1_staging"."x"', {}, False),
     ('select 1 as a from "awsdatacatalog"."poc"."orders"', {}, False),
     ('select 1 as a from "awsdatacatalog"."filterbuy"."orders"', {}, True),
     ("select 1 as a", {"external_location": "s3://elsewhere/"}, True),
 ])
 def test_models_are_checked_before_they_run(athena, sql, config, bad):
-    node = {"resource_type": "model", "name": "m", "compiled_code": sql, "config": config}
+    node = {"resource_type": "model", "name": "m", "compiled_code": sql, "config": config,
+            "schema": athena.space(OUT) + "_marts"}
     assert bool(athena.unsafe(OUT, {"nodes": {"m": node}}, {"nodes": {}})) is bad
 
 
 def test_only_its_own_databases_are_removed(athena):
-    mine = ["poc__run_data_1__base_marts", "poc__run_data_1__round_1", "poc__run_data_1__round_1_marts", "poc__run_data_1__round_10_marts"]
-    others = ["poc", "poc__prod_marts", "poc__run_data_1_b__base_marts", "poc__run_data_10__base", "sales"]
+    mine = ["poc__shop__run_data_1__base_marts", "poc__shop__run_data_1__round_1", "poc__shop__run_data_1__round_1_marts", "poc__shop__run_data_1__round_10_marts"]
+    others = ["poc", "poc__shop__prod_marts", "poc__shop__run_data_1_b__base_marts", "poc__shop__run_data_10__base", "sales"]
     pager = type("Pg", (), {"paginate": lambda s: [{"DatabaseList": [{"Name": n} for n in mine + others]}]})()
     athena.glue = type("G", (), {"get_paginator": lambda s, n: pager})()
     assert athena.databases(STATE / "runs/DATA-1/round-1") == mine[1:3]
@@ -79,7 +80,7 @@ def test_cleaning_removes_only_its_own_files(athena):
     athena.databases, athena.delete_files, athena.AwsError = lambda f: [], removed.append, ()
     athena.clean(STATE / "runs/DATA-1")
     athena.clean(STATE / "runs/DATA-1/round-1")
-    assert removed == ["s3://b/x/results/poc__run_data_1__", "s3://b/x/results/poc__run_data_1__round_1/"]
+    assert removed == ["s3://b/x/results/poc__shop__run_data_1__", "s3://b/x/results/poc__shop__run_data_1__round_1/"]
 
 
 def test_sample_data_is_typed_and_never_replaced(athena, tmp_path):
@@ -96,11 +97,11 @@ def test_sample_data_is_typed_and_never_replaced(athena, tmp_path):
 
 def test_drafts_have_their_own_databases(athena):
     out = STATE / "drafts/DATA-1"
-    mine, others = ["poc__drafts__data_1", "poc__drafts__data_1_marts"], ["poc__drafts__data_10_marts", "poc__run_data_1__base_marts", "poc__prod_marts"]
+    mine, others = ["poc__shop__drafts__data_1", "poc__shop__drafts__data_1_marts"], ["poc__shop__drafts__data_10_marts", "poc__shop__run_data_1__base_marts", "poc__shop__prod_marts"]
     pager = type("Pg", (), {"paginate": lambda s: [{"DatabaseList": [{"Name": n} for n in mine + others]}]})()
     athena.glue = type("G", (), {"get_paginator": lambda s, n: pager})()
     assert athena.databases(out) == mine
-    assert athena.logical(out, "poc__drafts__data_1_marts") == "main_marts"
+    assert athena.logical(out, "poc__shop__drafts__data_1_marts") == "main_marts"
 
 
 @pytest.mark.parametrize("fails", [False, True])
@@ -171,16 +172,34 @@ def test_a_ticket_cannot_bring_its_own_raw_data(tmp_path, monkeypatch):
             f.cache_clear()
 
 
+@pytest.mark.parametrize("sql, end", [
+    ("select a from raw.t order by a", 'ORDER BY a LIMIT 11'), ("select a from raw.t limit 5", "LIMIT 5"),
+    ("select a from raw.t limit 500", "LIMIT 11"), ("select a from raw.t union all select a from raw.u", "LIMIT 11"),
+])
+def test_a_persons_query_never_returns_more_rows(athena, sql, end):
+    ran = []
+    athena.execute = lambda out, sql, limit=None: ran.append(sql)
+    athena.look(STATE / "prod", sql, 11, 30)
+    assert ran[0].endswith(end) and '"poc".t' in ran[0]
+    assert athena.estimate(STATE / "prod", sql)["tables"][0] == "raw.t" and ran[1].startswith("explain SELECT")
+
+
 def test_a_namespace_keeps_runs_of_the_same_ticket_apart(athena, monkeypatch):
     plain = athena.space(STATE / "runs/DATA-1")
     monkeypatch.setenv("FACTORY_NAMESPACE", "r1")
-    mine = "poc__r1__run_data_1__base_marts"
+    mine = "poc__shop__r1__run_data_1__base_marts"
     pager = type("Pg", (), {"paginate": lambda s: [{"DatabaseList": [{"Name": n} for n in (
-        mine, "poc__run_data_1__base_marts", "poc__r2__run_data_1__base_marts")]}]})()
+        mine, "poc__shop__run_data_1__base_marts", "poc__shop__r2__run_data_1__base_marts")]}]})()
     athena.glue = type("G", (), {"get_paginator": lambda s, n: pager})()
-    assert plain == "poc__run_data_1" and athena.databases(STATE / "runs/DATA-1") == [mine]
+    assert plain == "poc__shop__run_data_1" and athena.databases(STATE / "runs/DATA-1") == [mine]
     assert athena.logical(STATE / "runs/DATA-1/base", mine) == "main_marts"
-    assert athena.space(STATE / "prod") == "poc__prod"  # there is one production, whoever builds it
+    # There is one production and one sample, whoever builds them.
+    assert athena.space(STATE / "prod") == "poc__shop__prod" and athena.space(STATE / "sample/raw") == "poc__shop__sample__raw"
+    # Postgres allows only 63 characters, and the namespace must still count after shortening.
+    athena.max_name = 63
+    short = athena.space(STATE / "runs/DATA-1/round-1")
+    monkeypatch.setenv("FACTORY_NAMESPACE", "r2")
+    assert short != athena.space(STATE / "runs/DATA-1/round-1")
     monkeypatch.setenv("FACTORY_NAMESPACE", "a__b")
     with pytest.raises(engines.Stop):
         athena.space(STATE / "runs/DATA-1")

@@ -48,7 +48,8 @@ ANSWER, STOP = "Run again with my answer", "Stop here"
 # All the factory gets to see of the worker's environment. Airflow's own settings and connections stay out of it,
 # and so does the GitHub token, because Claude and dbt run inside the factory.
 PASSED_ON = ("PATH", "HOME", "LANG", "TMPDIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy",
-             "no_proxy", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS")
+             "no_proxy", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+             "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG", "GOOGLE_CLOUD_PROJECT")
 PASSED_ON_PREFIXES = ("AWS_", "ANTHROPIC_", "CLAUDE_", "FACTORY_")
 
 
@@ -145,17 +146,18 @@ class FactoryWork(BaseOperator):
             command += ["--resume", str(paid), "--max-usd", str(self.max_usd)]
         self._process = subprocess.Popen(command, cwd=project, env=env, text=True, start_new_session=True,
                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        copied, last = {}, ""
+        copied, lines = {}, []
         for line in self._process.stdout:
             self.log.info("%s", line.rstrip())
-            last = line.strip() or last
+            lines.append(line.rstrip())
             copy_up(paid, saved, copied)
         self._process.wait()
         copy_up(paid, saved, copied)
 
         state = project / ".factory/runs" / self.ticket
         if not (state / "run.json").exists():
-            raise AirflowFailException(last)  # the ticket or the project is not ready, and trying again will not help
+            why = "\n".join(lines[-20:]).split("Stopped: ")[-1]
+            raise AirflowFailException(why)  # the ticket or the project is not ready, and trying again will not help
         run = json.loads((state / "run.json").read_text())
         spent = sum(sum(json.loads(f.read_text()).values()) for f in paid.glob("*/spent.json"))
         result = {"status": run["status"], "note": run["note"][:4000], "title": run["title"], "cost_usd": round(spent, 2),

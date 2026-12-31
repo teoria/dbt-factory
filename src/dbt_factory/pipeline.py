@@ -3,6 +3,8 @@ import hashlib
 import json
 import re
 import shutil
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,7 +12,8 @@ import yaml
 
 from . import agent, gates
 from .agent import snapshot
-from .engines import engine
+from .engines import engine, using_sample
+from .sample import make as make_sample
 from .util import BOT, OverBudget, Stop, dbt, dbt_results, git, manifest, policy, project, settings, state_dir
 
 
@@ -34,9 +37,27 @@ def load_ticket(ticket_id, decision=None):
                    "If the data itself is wrong, fix it at its source instead.")
     if t.get("id") != ticket_id or not t.get("problem") or not (t.get("done_when") or t.get("fixes")):
         raise Stop(f"{ticket_id} needs a matching id, a problem, and at least one done_when check.")
+    if settled := answers(ticket_id, t.get("questions") or []):
+        t["problem"] = f"{t['problem'].rstrip()}\n\nSettled by a person:\n{settled}"
     t["done_when"] = t.get("done_when") or []
     t["may_change"] = t.get("may_change") or []
     return t
+
+
+def answers(ticket_id, questions):
+    """What a person answered, for the agents. The answers that were only possible are left out."""
+    settled = []
+    for q in questions:
+        q = q if isinstance(q, dict) else {"question": q}
+        answer = q.get("answer")
+        if isinstance(answer, bool):  # YAML reads a bare yes or no this way
+            answer = "yes" if answer else "no"
+        answer = "" if answer is None else " ".join(str(answer).split())
+        if not answer or not q.get("question"):
+            raise Stop(f"{ticket_id} has a question without an answer: {q.get('question')}\n"
+                       "Write it under answer, or delete the question if it no longer matters.")
+        settled.append(f"{q['question']} {answer}")
+    return agent.bullets(settled) if settled else ""
 
 
 def run_dir(ticket_id):
@@ -52,7 +73,19 @@ def load_run(ticket_id):
 
 def save_run(run):
     run_dir(run["id"]).mkdir(parents=True, exist_ok=True)
-    (run_dir(run["id"]) / "run.json").write_text(json.dumps(run, indent=2))
+    # Swapped in whole, because an app may be reading it while the run goes on.
+    f = run_dir(run["id"]) / "run.json"
+    draft = f.with_suffix(".tmp")
+    draft.write_text(json.dumps(run, indent=2))
+    draft.replace(f)
+
+
+def step(run, name, **more):
+    """Save what the run is doing now: prepare, plan, build, test (the checks) or verify (the independent test)."""
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    run.setdefault("started_at", now)
+    run["step"] = {"name": name, **more, "started_at": now}
+    save_run(run)
 
 
 def check_committed():
@@ -63,7 +96,7 @@ def check_committed():
 def _run(ticket_id, agent_name="claude", record=False, auto_ship=True, decision=None, budget=None, saved=None):
     ticket, rules, out = load_ticket(ticket_id, decision), policy(), run_dir(ticket_id)
     if ticket.get("raw_data") and engine().name != "DuckDB" and Path(ticket["raw_data"]) != Path(rules["raw_data"]):
-        raise Stop(f"{ticket_id} has its own raw_data folder. That only works with DuckDB: on Athena a run reads the raw schema.")
+        raise Stop(f"{ticket_id} has its own raw_data folder. That only works with DuckDB: elsewhere a run reads the raw schema.")
     engine()  # stops here on a bad setting, before the run is saved as running
     check_committed()
     tree, branch = state_dir() / "work" / ticket_id, f"factory/{ticket_id}"
@@ -84,11 +117,13 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True, decision=
             raise Stop("The project's dbt packages are not installed. Run `uv run dbt deps` first.")
         # A copy, so an agent can never reach the installed ones.
         shutil.copytree(installed, work / project().packages, dirs_exist_ok=True)
-    save_run(state)
+    step(state, "prepare")
 
     usual = project().root / rules["raw_data"]
     raw = project().root / (ticket.get("raw_data") or rules["raw_data"])
     base, usual_base, before = out / "base", None, None
+    # An incident is about rows that failed today, and the sample may not hold them.
+    engine().sampled = engine().has_sample and not ticket.get("fixes")
     engine().prepare(base, raw)
     if ticket.get("fixes"):
         # The project is expected to fail on this data. The change must fix that and make nothing else worse.
@@ -100,6 +135,12 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True, decision=
                                                 "so a change would prove nothing.")
     else:
         build_before(work, base)
+    gates.check_base(base)
+    if engine().sampled and not gates.failed_checks(ticket, base):
+        say("  The ticket checks pass on the sample, so this run uses all data.")
+        engine().sampled = False
+        engine().prepare(base, raw)
+        build_before(work, base)
     if raw.resolve() != usual.resolve():
         usual_base = out / "usual-base"
         engine().prepare(usual_base, usual)
@@ -110,10 +151,11 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True, decision=
     base_tree = snapshot(work)
     if saved:
         # Answers only fit the ticket and the rules they were given for. The files are checked for each answer.
-        asked = json.dumps([ticket, rules, settings("agent_rules.md")], sort_keys=True, default=str)
+        asked = json.dumps([ticket, rules, settings("agent_rules.md"), engine().sampled], sort_keys=True, default=str)
         saved = Path(saved).resolve() / hashlib.sha256(asked.encode()).hexdigest()[:12]
     team = agent.Team(ticket_id, work, agent_name, record, rules["session_budget_usd"], budget, saved)
     say("  plan")
+    step(state, "plan")
     plan = state["plan"] = team.ask("plan", agent.plan_prompt(ticket))
     state["cost_usd"] = round(team.cost, 4)
     save_run(state)
@@ -123,6 +165,7 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True, decision=
     feedback, probes = None, []
     for n in range(1, rules["max_rounds"] + 1):
         say(f"  round {n}: build")
+        step(state, "build", round=n)
         result = team.ask("build", agent.build_prompt(ticket, plan, feedback))
         after = snapshot(work)
         this = {"n": n, **result, "gates": []}
@@ -135,14 +178,15 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True, decision=
         ctx = SimpleNamespace(
             ticket=ticket, policy=rules, work=work, base=base, new=out / f"round-{n}", diff=[], plan=plan,
             before=before, usual_base=usual_base,
-            team=team, probes=probes, patch=git("diff", base_tree, after),
+            team=team, probes=probes, raw=raw, original=lambda: original(ticket_id, state["base"]), patch=git("diff", base_tree, after),
             changed=[inside(line.split("\t")[2]) for line in stat],
             lines=sum(int(x) for line in stat for x in line.split("\t")[:2] if x.isdigit()))
         engine().prepare(ctx.new, raw)
         if usual_base:
             engine().prepare(ctx.new / "usual", usual)
         feedback = None
-        for name, gate in gates.GATES:
+        for name, gate in gates.GATES + ([("All data", gates.full_data)] if engine().sampled else []):
+            step(state, "verify" if gate is gates.independent_test else "test", round=n, check=name)
             try:
                 passed, detail = gate(ctx)
             except gates.NeedsHuman as e:
@@ -163,7 +207,8 @@ def _run(ticket_id, agent_name="claude", record=False, auto_ship=True, decision=
     if project().has_packages:
         git("rm", "-rq", "--cached", "--ignore-unmatch", project().packages, cwd=work)
     git(*BOT, "commit", "--no-verify", "-m", f"{ticket_id}: {ticket['title']}", cwd=work)
-    state.update(commit=git("rev-parse", "HEAD", cwd=work), diff=ctx.diff, reasons=gates.approval_reasons(ctx))
+    state.update(commit=git("rev-parse", "HEAD", cwd=work), diff=ctx.diff, new_models=ctx.new_models,
+                 reasons=gates.approval_reasons(ctx))
     if state["reasons"]:
         return finish(state, "awaiting_approval", "; ".join(state["reasons"]))
     finish(state, "ready", "Low risk: only adds new things")
@@ -184,9 +229,26 @@ def inside(path):
     return path.removeprefix(prefix + "/") if path.startswith(prefix + "/") else f"../{path}"
 
 
+@contextmanager
+def original(ticket_id, commit):
+    """The project as it was before the change, in a folder of its own."""
+    tree = state_dir() / "work" / f"{ticket_id}-base"
+    git("worktree", "remove", "--force", str(tree), check=False)
+    shutil.rmtree(tree, ignore_errors=True)
+    git("worktree", "prune")
+    git("worktree", "add", "--detach", str(tree), commit)
+    try:
+        if project().has_packages:
+            shutil.copytree(project().root / project().packages, tree / project().prefix / project().packages, dirs_exist_ok=True)
+        yield tree / project().prefix
+    finally:
+        git("worktree", "remove", "--force", str(tree), check=False)
+
+
 def run(ticket_id, *args, **kwargs):
     try:
-        return _run(ticket_id, *args, **kwargs)
+        with using_sample(True):  # a run may still choose all data
+            return _run(ticket_id, *args, **kwargs)
     except BaseException as e:
         # Never leave a run marked "running" after it stopped, whatever stopped it. Ctrl-C counts too.
         f = run_dir(ticket_id) / "run.json"
@@ -200,7 +262,9 @@ def run(ticket_id, *args, **kwargs):
 
 
 def finish(state, status, note):
-    state.update(status=status, note=note, usage=engine().usage())
+    state.pop("step", None)
+    state.update(status=status, note=note, usage=engine().usage(),
+                 finished_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
     save_run(state)
     write_review(state)
     say(f"  -> {status}: {note}")
@@ -289,8 +353,9 @@ def ship(ticket_id):
     save_run(s)
     write_review(s)
     prod = state_dir() / "prod"
-    engine().prepare(prod, project().root / policy()["raw_data"])
-    ok, log = dbt("build", project().root, prod)
+    with using_sample(False):
+        engine().prepare(prod, project().root / policy()["raw_data"])
+        ok, log = dbt("build", project().root, prod)
     built = f"production build {'passed' if ok else 'FAILED'}"
     s["note"] = f"Merged into {s['target']}, {built}. {checked}"
     save_run(s)
@@ -305,7 +370,7 @@ def watch(raw=None):
     """Run today's data through the shipped models. Each failing test becomes a draft ticket."""
     out = state_dir() / "watch"
     if raw and engine().name != "DuckDB":
-        raise Stop("--raw only works with DuckDB. On Athena, watch reads the raw schema.")
+        raise Stop("--raw only works with DuckDB. Elsewhere, watch reads the raw schema.")
     folder = (project().root / (raw or policy()["raw_data"])).resolve()
     engine().prepare(out, folder)
     (out / "target/run_results.json").unlink(missing_ok=True)
@@ -346,6 +411,33 @@ def load_raw():
         raise Stop("DuckDB loads the CSV files by itself on every run.")
     for line in engine().load_raw(project().root / policy()["raw_data"], state_dir() / "load"):
         say(f"  {line}")
+
+
+def sample():
+    """Fill the sample schemas from the raw tables, with personal data masked."""
+    if not engine().has_sample:
+        raise Stop("Set `sample` under engine in factory/policy.yml first. It works with Postgres for now.")
+    out = state_dir() / "drafts/sample"
+    engine().prepare(out, project().root / policy()["raw_data"])
+    say(f"{engine().name}: choosing rows")
+    make_sample(out, say)
+    say("Runs now use the sample, and look at all data once before a change is ready.")
+
+
+def check():
+    """Sign in, look at the raw schemas, then build and remove the project once. Costs no Claude session."""
+    db, out = engine(), state_dir() / "drafts/check"
+    say(f"{db.name}: connecting")
+    db.prepare(out, project().root / policy()["raw_data"])
+    try:
+        tables = {(s, t) for s, t, *_ in db.columns(out) if s in db.sources}
+        for name, real in db.sources.items():
+            say(f"  {name}.*{f' is {real}' if real != name else ''}: {sum(s == name for s, _ in tables)} tables")
+        build_before(project().root, out)
+        gates.check_base(out)
+    finally:
+        db.clean(out)
+    say("The project builds, and its SQL can be checked. Ready to run tickets.")
 
 
 def status():

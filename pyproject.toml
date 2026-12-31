@@ -31,6 +31,18 @@ athena = [
     "dbt-athena>=1.10",
     "sqlglot>=30",
 ]
+bigquery = [
+    "dbt-bigquery>=1.10",
+    "sqlglot>=30",
+]
+postgres = [
+    "dbt-postgres>=1.10",
+    "sqlglot>=30",
+]
+snowflake = [
+    "dbt-snowflake>=1.10",
+    "sqlglot>=30",
+]
 
 [project.urls]
 Repository = "https://github.com/teoria/dbt-factory"
@@ -42,6 +54,7 @@ factory = "dbt_factory.__main__:main"
 
 [dependency-groups]
 dev = [
+    "fakesnow[server]==0.15.1",
     "pytest==9.2.0",
     "pytest-xdist==3.8.0",
 ]

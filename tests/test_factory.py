@@ -5,9 +5,12 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
+
+from dbt_factory import engines, gates, util
 
 SAMPLE = Path(__file__).resolve().parent / "project"
 MARTS = "models/marts/"
@@ -74,6 +77,9 @@ def test_low_risk_ticket_ships_by_itself(factory):
     out, run = factory.run("DATA-101")
     assert run["status"] == "shipped", out
     assert "production build passed" in out
+    [new] = run["new_models"]
+    assert run["diff"] == [] and new["model"] == "fct_customer_orders"
+    assert new["rows_after"] > 0 and new["totals"] and new["rows"][0]["before"] is None
     assert (factory.root / MARTS / "fct_customer_orders.sql").exists()
 
 
@@ -169,6 +175,45 @@ def test_jira_text_becomes_a_draft_ticket(factory):
     assert len(factory.git("worktree", "list").splitlines()) == 1
 
 
+def test_questions_must_be_answered_before_a_run(factory):
+    asked = {"question": "Do gift cards\nstatus: ready count?", "answers": [
+        {"answer": "Yes", "changes": "Nothing: the checks\nalready count them"}, {"answer": "No", "changes": "12 orders go down"}]}
+    _, text = from_jira(factory, "DATA-105 Wrong amounts\n", draft={**JIRA_DRAFT, "questions": [asked]})
+    ticket = yaml.safe_load(text)
+    assert ticket["status"] == "draft"
+    first, made_up = ticket["questions"]
+    assert first == {"question": "Do gift cards status: ready count?", "answer": "", "answers": [
+        {"answer": "Yes", "changes": "Nothing: the checks already count them"}, {"answer": "No", "changes": "12 orders go down"}]}
+    assert "fct_made_up" in made_up["question"] and made_up["answers"] == []
+
+    f = factory.root / "factory/tickets/DATA-102.yml"
+    ticket = yaml.safe_load(f.read_text()) | {"questions": [first]}
+    f.write_text(yaml.safe_dump(ticket))
+    factory.commit("ask")
+    out, run = factory.run("DATA-102")
+    assert "a question without an answer: Do gift cards" in out and not run
+
+
+def test_answers_reach_every_agent(tmp_path, monkeypatch):
+    from dbt_factory import agent, pipeline
+    monkeypatch.setattr(pipeline, "project", lambda: SimpleNamespace(root=tmp_path))
+    f = tmp_path / "factory/tickets/DATA-1.yml"
+    f.parent.mkdir(parents=True)
+
+    def text(answer):
+        f.write_text("id: DATA-1\ntitle: t\nstatus: ready\nproblem: Wrong.\ndone_when: [{text: ok, sql: select 1}]\n"
+                     "questions:\n- question: Do gift cards count?\n  answers: [{answer: Maybe, changes: x}]\n"
+                     f"  answer: {answer}\n")
+        return agent.ticket_text(pipeline.load_ticket("DATA-1"))
+
+    assert "Settled by a person:\n- Do gift cards count? Only paid ones\n" in text("Only paid ones")
+    assert "Maybe" not in text("Only paid ones")
+    assert "count? no\n" in text("no") and "count? 1\n" in text("1")
+    for empty in ("''", "'  '", "null"):
+        with pytest.raises(pipeline.Stop, match="without an answer"):
+            text(empty)
+
+
 def test_jira_issue_key_is_never_guessed(factory):
     out, text = from_jira(factory, "Wrong amounts\nblocks DATA-105\n")
     assert "--id" in out and not text
@@ -198,6 +243,13 @@ def test_risky_ticket_waits_for_a_person(factory):
     out, run = factory.run("DATA-102")
     assert run["status"] == "awaiting_approval", out
     assert "success" not in (factory.root / MARTS / "fct_orders.sql").read_text()
+    assert "step" not in run and run["started_at"] <= run["finished_at"]
+    [d] = [d for d in run["diff"] if d["model"] == "fct_orders"]
+    assert d["key"] == "order_id" and list(d["totals"]) == ["amount"] and d["hidden_columns"] == []
+    assert d["totals"]["amount"]["before"] > d["totals"]["amount"]["after"] > 0
+    assert 0 < len(d["rows"]) <= 5
+    for row in d["rows"]:
+        assert set(row["before"]) == set(row["after"]) == {"amount"} and row["before"] != row["after"]
     assert "not ready to ship" in factory.cli("ship", "DATA-102")
     assert "shipped to main" in factory.cli("approve", "DATA-102", "--by", "Dana")
     assert "Approved-by: Dana" in factory.git("log", "-1")
@@ -321,6 +373,66 @@ def test_unlisted_model_change_is_blocked(factory):
     out, run = factory.run("DATA-102")
     assert run["status"] == "blocked", out
     assert last_gate(run)["name"] == "Blast radius"
+
+
+def test_step_is_saved_as_it_starts(tmp_path, monkeypatch):
+    from dbt_factory import pipeline
+    factory, seen, save = Factory(tmp_path), [], pipeline.save_run
+    monkeypatch.chdir(tmp_path)
+
+    def saved(run):
+        save(run)
+        on_disk = json.loads((tmp_path / ".factory/runs/DATA-102/run.json").read_text())
+        if step := on_disk.get("step"):
+            assert on_disk["status"] == "running" and step["started_at"] >= on_disk["started_at"]
+            seen.append((step["name"], step.get("round"), step.get("check")))
+        else:
+            assert on_disk["status"] != "running"
+
+    monkeypatch.setattr(pipeline, "save_run", saved)
+    for cached in (util.project, engines.engine):
+        cached.cache_clear()
+    try:
+        pipeline.run("DATA-102", "replay")
+    finally:
+        for cached in (util.project, engines.engine):
+            cached.cache_clear()
+    steps = list(dict.fromkeys(seen))
+    assert steps[:4] == [("prepare", None, None), ("plan", None, None), ("build", 1, None), ("test", 1, "Scope")], steps
+    assert steps[-1] == ("verify", steps[-1][1], "Independent test"), steps
+
+
+RULE = {"allowed_schema": "main_staging", "column_names": "(e_?mail|phone)", "value_pattern": r"[^@\s]+@[^@\s]+\.[a-z]{2,}"}
+
+
+def test_evidence_shows_numbers_and_never_personal_data():
+    from datetime import date
+    from decimal import Decimal
+    cols = ["order_id", "phone", "contact", "amount", "tax", "day", "note", "score"]
+    before = cols, [(i, 5550000 + i, f"a{i}@b.com", Decimal("0.10"), 0.1, date(2026, 1, 1), "n", float("nan")) for i in range(10)]
+    after = cols, [(i, 5550001 + i, "gone", Decimal("0.20"), 0.1, date(2026, 1, 1), "x" * 500, 1.0) for i in range(1, 11)]
+    got = gates.evidence(before, after, ["phone", "order_id"], "main_marts", RULE)
+    text = json.dumps(got, allow_nan=False)
+    assert "555" not in text and "@" not in text and "gone" not in text
+    assert got["hidden_columns"] == ["phone", "contact"]
+    assert got["totals"] == {"amount": {"before": 1.0, "after": 2.0}, "tax": {"before": 1.0, "after": 1.0}}
+    assert got["key"] == "order_id" and len(got["rows"]) == 5
+    assert got["rows"][0]["before"] == {"amount": 0.1, "note": "n", "score": "nan"}
+    assert got["rows"][0]["after"]["note"] == "x" * 80 + "..."
+    # An added and a removed row, when there is room for them.
+    got = gates.evidence((["id", "n"], [(1, 1), (2, 1)]), (["id", "n"], [(2, 1), (3, 4)]), ["id"], "main_marts", RULE)
+    assert got["rows"] == [{"key": 1, "before": {"id": 1, "n": 1}, "after": None},
+                           {"key": 3, "before": None, "after": {"id": 3, "n": 4}}]
+
+
+@pytest.mark.parametrize("schema,keys,rows", [
+    ("main_staging", ["id"], [(1, 1), (2, 1)]),  # personal data may live here
+    ("main_marts", [], [(1, 1), (2, 1)]),        # nothing says which rows belong together
+    ("main_marts", ["id"], [(1, 1), (1, 1)]),
+])
+def test_rows_are_left_out_when_they_cannot_be_shown_safely(schema, keys, rows):
+    got = gates.evidence((["id", "n"], rows), (["id", "n"], [(1, 5), (2, 1)]), keys, schema, RULE)
+    assert "rows" not in got and got["totals"]["n"] == {"before": 2.0, "after": 6.0}
 
 
 def test_loosened_test_is_called_out_to_the_approver(factory):
